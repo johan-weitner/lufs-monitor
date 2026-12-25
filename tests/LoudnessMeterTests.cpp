@@ -156,3 +156,44 @@ TEST_CASE("the meter recovers after NaN or inf input")
         CHECK(m.integratedLufs() == Approx(-23.0).margin(0.1));
     }
 }
+
+// ---- K-weighting across the spectrum (expectations from the ITU-R BS.1770 48 kHz table, not from our code)
+
+namespace {
+/** Gain in dB of the BS.1770 K-weighting at freqHz, from the standard's literal 48 kHz coefficients. */
+double ituKWeightingDb (double freqHz)
+{
+    const double w = 2.0 * 3.14159265358979323846 * freqHz / 48000.0;
+    auto magnitude = [w] (double b0, double b1, double b2, double a1, double a2)
+    {
+        const double nr = b0 + b1 * std::cos (w) + b2 * std::cos (2 * w), ni = -(b1 * std::sin (w) + b2 * std::sin (2 * w));
+        const double dr = 1.0 + a1 * std::cos (w) + a2 * std::cos (2 * w), di = -(a1 * std::sin (w) + a2 * std::sin (2 * w));
+        return std::sqrt ((nr * nr + ni * ni) / (dr * dr + di * di));
+    };
+    const double shelf = magnitude (1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585);
+    const double highPass = magnitude (1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621);
+    return 20.0 * std::log10 (shelf * highPass);
+}
+}
+
+TEST_CASE("48k high-pass coefficients match BS.1770")
+{
+    const auto c = detail::highPassCoefficients (48000.0);
+    CHECK(c[0] == 1.0);
+    CHECK(c[1] == -2.0);
+    CHECK(c[2] == 1.0);
+    CHECK(c[3] == Approx(-1.99004745483398).margin(1e-9));
+    CHECK(c[4] == Approx( 0.99007225036621).margin(1e-9));
+}
+
+TEST_CASE("K-weighting is right away from 1 kHz, at every sample rate")
+{
+    const double fs = GENERATE(44100.0, 48000.0, 96000.0);
+    const double freq = GENERATE(50.0, 100.0, 10000.0);
+    // A stereo sine at -23 dBFS peak has a mean-square sum of -23 dB; K-weighting and the -0.691 offset do the rest.
+    const double expected = -23.0 - 0.691 + ituKWeightingDb (freq);
+    auto m = prepared (fs);
+    feed (m, sine (fs, freq, -23.0, 20.0), 2);
+    INFO("fs " << fs << " freq " << freq);
+    CHECK(m.integratedLufs() == Approx(expected).margin(0.1));
+}

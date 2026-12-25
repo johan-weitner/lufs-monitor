@@ -38,6 +38,8 @@ float LufsMonitorProcessor::integratedLufs() const noexcept  { return integrated
 float LufsMonitorProcessor::measuredSeconds() const noexcept { return seconds_.load (std::memory_order_relaxed); }
 bool  LufsMonitorProcessor::isMeasuring() const noexcept     { return measuring_.load (std::memory_order_relaxed); }
 void  LufsMonitorProcessor::requestReset() noexcept          { resetRequested_.store (true, std::memory_order_relaxed); }
+bool  LufsMonitorProcessor::isResetPending() const noexcept  { return resetRequested_.load (std::memory_order_relaxed); }
+std::uint32_t LufsMonitorProcessor::blockCounter() const noexcept { return blockCounter_.load (std::memory_order_relaxed); }
 
 void LufsMonitorProcessor::prepareToPlay (double sampleRate, int)
 {
@@ -72,13 +74,10 @@ void LufsMonitorProcessor::publish() noexcept
 void LufsMonitorProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     // The buffer is only ever read: the plugin is a meter and must not change the audio.
+    const juce::ScopedNoDenormals noDenormals;
     const int numSamples = buffer.getNumSamples();
 
-    if (resetRequested_.exchange (false, std::memory_order_relaxed))
-    {
-        clearMeasurement();
-        tracker_.forget();
-    }
+    applyPendingReset();
 
     bool hasTransport = false, isPlaying = false;
     std::int64_t position = 0;
@@ -120,6 +119,27 @@ void LufsMonitorProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
 
     measuring_.store (measure, std::memory_order_relaxed);
     publish();
+    blockCounter_.fetch_add (1, std::memory_order_relaxed);
+}
+
+void LufsMonitorProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    AudioProcessor::processBlockBypassed (buffer, midi);
+
+    // Bypassed audio is not measured, but the display must say so and Reset must still work.
+    applyPendingReset();
+    measuring_.store (false, std::memory_order_relaxed);
+    publish();
+    blockCounter_.fetch_add (1, std::memory_order_relaxed);
+}
+
+void LufsMonitorProcessor::applyPendingReset() noexcept
+{
+    if (resetRequested_.exchange (false, std::memory_order_relaxed))
+    {
+        clearMeasurement();
+        tracker_.forget();
+    }
 }
 
 juce::AudioProcessorEditor* LufsMonitorProcessor::createEditor()

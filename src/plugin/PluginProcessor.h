@@ -22,13 +22,17 @@ public:
     float measuredSeconds() const noexcept;
     bool  isMeasuring() const noexcept;               // was the last block measured?
     void  requestReset() noexcept;                    // any thread; applied at the next block
+    bool  isResetPending() const noexcept;            // requested but no block has run since
+    std::uint32_t blockCounter() const noexcept;      // advances on every audio callback
     const lufs::History<kHistoryCapacity>& history() const noexcept { return history_; }
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
     bool isBusesLayoutSupported (const BusesLayout&) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using juce::AudioProcessor::processBlock;
+    using juce::AudioProcessor::processBlockBypassed;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -50,6 +54,7 @@ public:
 
 private:
     void clearMeasurement() noexcept;                 // audio thread
+    void applyPendingReset() noexcept;                // audio thread
     void publish() noexcept;
 
     lufs::LoudnessMeter meter_;
@@ -61,6 +66,7 @@ private:
     std::atomic<float> seconds_ { 0.0f };
     std::atomic<bool> measuring_ { false };
     std::atomic<bool> resetRequested_ { false };
+    std::atomic<std::uint32_t> blockCounter_ { 0 };
 
     int historyInterval_ = 4800;                      // samples per history point
     int samplesSinceHistoryPoint_ = 0;

@@ -9,7 +9,7 @@ enum class TransportAction { Pause, Measure, ResetThenMeasure };
     fresh measurement, from what the host says about its transport.
 
     Measures only while playing. Resuming from where playback stopped
-    continues; starting anywhere else, or a jump during playback (loop,
+    (anywhere inside the last block played) continues; starting anywhere else, or a jump during playback (loop,
     locate), starts over. With no transport information it always measures. */
 class TransportTracker
 {
@@ -26,6 +26,7 @@ private:
     bool wasPlaying_ = false;
     bool hasExpected_ = false;
     std::int64_t expectedPosition_ = 0;   // where a continuing measurement would resume
+    std::int64_t lastBlockStart_ = 0;     // hosts that stop mid-block park the cursor inside the last block
 };
 
 } // namespace lufs

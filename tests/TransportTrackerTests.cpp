@@ -103,3 +103,31 @@ TEST_CASE("transport info appearing after a spell without it does not reset")
     CHECK(t.update (false, false, 0, 512) == A::Measure);
     CHECK(t.update (true, true, 44100, 512) == A::Measure);
 }
+
+TEST_CASE("resume from a stop that landed inside the last block continues")
+{
+    TransportTracker t;
+    for (std::int64_t pos = 0; pos < 48000; pos += 480)
+        t.update (true, true, pos, 480);
+    // The host stopped 300 samples into the last block (47520..48000) and parks the cursor there.
+    CHECK(t.update (true, false, 47820, 480) == A::Pause);
+    CHECK(t.update (true, true, 47820, 480) == A::Measure);
+    CHECK(t.update (true, true, 48300, 480) == A::Measure);
+}
+
+TEST_CASE("resume from before the last block still resets")
+{
+    TransportTracker t;
+    for (std::int64_t pos = 0; pos < 48000; pos += 480)
+        t.update (true, true, pos, 480);
+    t.update (true, false, 47000, 480);
+    CHECK(t.update (true, true, 47000, 480) == A::ResetThenMeasure);
+}
+
+TEST_CASE("a small backwards jump during playback still resets")
+{
+    TransportTracker t;
+    for (std::int64_t pos = 0; pos < 48000; pos += 480)
+        t.update (true, true, pos, 480);
+    CHECK(t.update (true, true, 47820, 480) == A::ResetThenMeasure);   // no stop in between: a real jump
+}

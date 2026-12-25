@@ -12,6 +12,8 @@ public:
 
     /** Repaints if the history or the target changed since the last call. */
     void refresh();
+    /** Draws an empty graph while a reset is waiting for the audio thread. */
+    void setCleared (bool shouldBeCleared);
     void paint (juce::Graphics&) override;
 
 private:
@@ -19,4 +21,5 @@ private:
     int lastSize_ = -1;
     std::uint32_t lastGeneration_ = 0;
     float lastTarget_ = 0.0f;
+    bool cleared_ = false;
 };

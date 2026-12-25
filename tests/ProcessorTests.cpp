@@ -411,3 +411,79 @@ TEST_CASE("the plus and minus buttons step the target by 0.1 and stop at the lim
     minus->onClick();
     CHECK(rig.proc.targetLufs() == Approx(-30.0f));
 }
+
+// ---------------------------------------------------------------- review fixes
+
+TEST_CASE("parseTargetText")
+{
+    auto ok = [] (const char* utf8, float expected)
+    {
+        const auto v = parseTargetText (juce::String::fromUTF8 (utf8));
+        INFO(utf8);
+        REQUIRE(v.has_value());
+        CHECK(*v == Approx(expected).margin(0.0001));
+    };
+    ok ("-14.5", -14.5f);
+    ok ("-14,5", -14.5f);                       // decimal comma
+    ok ("-14.0 LUFS", -14.0f);
+    ok (" -9 lufs ", -9.0f);
+    ok ("14", -14.0f);                          // a target is always negative
+    ok ("\xe2\x88\x92" "14", -14.0f);           // Unicode minus
+    ok ("\xe2\x80\x93" "14,5", -14.5f);         // en dash
+    ok ("-40", -30.0f);                         // clamped to the range
+    ok ("-2", -6.0f);
+
+    for (const char* bad : { "", "abc", "LUFS 14", "--14", "-14.5.2", "-", "1e3", "-14 dB" })
+    {
+        INFO(bad);
+        CHECK_FALSE(parseTargetText (juce::String::fromUTF8 (bad)).has_value());
+    }
+}
+
+TEST_CASE("bypassed processing shows paused and still honours Reset")
+{
+    Rig rig;
+    rig.run (-23.0, 5.0);
+    REQUIRE(rig.proc.isMeasuring());
+    juce::AudioBuffer<float> buffer (2, 512);
+    buffer.clear();
+    rig.proc.processBlockBypassed (buffer, rig.midi);
+    CHECK_FALSE(rig.proc.isMeasuring());
+    CHECK(rig.proc.integratedLufs() == Approx(-23.0f).margin(0.1));    // reading kept
+
+    rig.proc.requestReset();
+    rig.proc.processBlockBypassed (buffer, rig.midi);
+    CHECK(std::isnan (rig.proc.integratedLufs()));
+    CHECK(rig.proc.history().size() == 0);
+}
+
+TEST_CASE("the editor shows paused when the host stops calling process")
+{
+    Rig rig;
+    std::unique_ptr<juce::AudioProcessorEditor> base (rig.proc.createEditor());
+    auto* editor = dynamic_cast<LufsMonitorEditor*> (base.get());
+    REQUIRE(editor != nullptr);
+    rig.run (-23.0, 2.0);
+    editor->refresh();
+    CHECK(editor->showsMeasuring());
+    for (int i = 0; i < 10; ++i)                // a third of a second of timer ticks with no audio callbacks
+        editor->refresh();
+    CHECK_FALSE(editor->showsMeasuring());
+    rig.run (-23.0, 0.1);
+    editor->refresh();
+    CHECK(editor->showsMeasuring());
+}
+
+TEST_CASE("Reset shows a cleared display even while no audio is being processed")
+{
+    Rig rig;
+    std::unique_ptr<juce::AudioProcessorEditor> base (rig.proc.createEditor());
+    auto* editor = dynamic_cast<LufsMonitorEditor*> (base.get());
+    REQUIRE(editor != nullptr);
+    rig.run (-23.0, 5.0);
+    editor->refresh();
+    CHECK(editor->shownReadingText() == "-23.0");
+    rig.proc.requestReset();                    // no processBlock follows
+    editor->refresh();
+    CHECK(editor->shownReadingText() == "--.-");
+}

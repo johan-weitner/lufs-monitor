@@ -18,6 +18,14 @@ void HistoryGraph::refresh()
     repaint();
 }
 
+void HistoryGraph::setCleared (bool shouldBeCleared)
+{
+    if (cleared_ == shouldBeCleared)
+        return;
+    cleared_ = shouldBeCleared;
+    repaint();
+}
+
 void HistoryGraph::paint (juce::Graphics& g)
 {
     const auto bounds = getLocalBounds().toFloat();
@@ -58,7 +66,7 @@ void HistoryGraph::paint (juce::Graphics& g)
 
     const auto& history = processor_.history();
     const int size = juce::jmin (history.size(), LufsMonitorProcessor::kHistoryCapacity);
-    if (size < 1)
+    if (size < 1 || cleared_)
         return;
 
     // One vertex per pixel column at most; the whole pass always fills the width.

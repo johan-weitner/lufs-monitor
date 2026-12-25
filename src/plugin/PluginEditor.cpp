@@ -142,10 +142,24 @@ void LufsMonitorEditor::paint (juce::Graphics& g)
 
 void LufsMonitorEditor::refresh()
 {
+    // A reset is applied by the audio thread; until it runs, show the cleared state.
+    const bool resetPending = processor_.isResetPending();
     const float target = processor_.targetLufs();
-    const float lufs = processor_.integratedLufs();
-    const float seconds = processor_.measuredSeconds();
-    const bool measuring = processor_.isMeasuring();
+    const float lufs = resetPending ? std::numeric_limits<float>::quiet_NaN() : processor_.integratedLufs();
+    const float seconds = resetPending ? 0.0f : processor_.measuredSeconds();
+
+    // If the host has stopped calling us (bypass, suspended processing), we are not measuring.
+    const auto blockCounter = processor_.blockCounter();
+    if (blockCounter != lastBlockCounter_)
+    {
+        lastBlockCounter_ = blockCounter;
+        ticksSinceBlock_ = 0;
+    }
+    else if (ticksSinceBlock_ < kStaleTicks)
+    {
+        ++ticksSinceBlock_;
+    }
+    const bool measuring = processor_.isMeasuring() && ticksSinceBlock_ < kStaleTicks;
 
     if (firstRefresh_ || ! juce::exactlyEqual (target, shownTarget_))
     {
@@ -158,6 +172,7 @@ void LufsMonitorEditor::refresh()
     const float delta = lufs - target;                  // NaN while there is no reading
     readout_.setValues (lufs, delta);
     arcMeter_.setDelta (delta);
+    historyGraph_.setCleared (resetPending);
     historyGraph_.refresh();
 
     if (firstRefresh_ || measuring != shownMeasuring_)
@@ -171,6 +186,11 @@ void LufsMonitorEditor::refresh()
         repaint (kFooterArea);
     }
     firstRefresh_ = false;
+}
+
+juce::String LufsMonitorEditor::shownReadingText() const
+{
+    return formatLufs (shownLufs_);
 }
 
 void LufsMonitorEditor::nudgeTarget (float deltaLufs)
@@ -189,18 +209,35 @@ void LufsMonitorEditor::commitTargetText()
 {
     if (auto* param = processor_.apvts.getParameter (LufsMonitorProcessor::kTargetId))
     {
-        const auto text = targetField_.getText().trim();
-        const bool numeric = text.containsAnyOf ("0123456789");
-        if (numeric)
+        if (const auto value = parseTargetText (targetField_.getText()))
         {
-            const float typed = text.getFloatValue();
-            // A target is always negative; "14" is read as -14.
-            const float value = typed > 0.0f ? -typed : typed;
             param->beginChangeGesture();
-            param->setValueNotifyingHost (param->convertTo0to1 (value));
+            param->setValueNotifyingHost (param->convertTo0to1 (*value));
             param->endChangeGesture();
         }
+        // Whether accepted or rejected, show the target as it now stands.
         shownTarget_ = processor_.targetLufs();
         targetField_.setText (juce::String (shownTarget_, 1) + " LUFS", juce::dontSendNotification);
     }
+}
+
+std::optional<float> parseTargetText (const juce::String& text)
+{
+    auto s = text.replace (juce::String::fromUTF8 ("\xe2\x88\x92"), "-")     // Unicode minus
+                 .replace (juce::String::fromUTF8 ("\xe2\x80\x93"), "-")     // en dash
+                 .replace (juce::String::fromUTF8 ("\xe2\x80\x94"), "-")     // em dash
+                 .replaceCharacter (',', '.')
+                 .trim();
+    if (s.endsWithIgnoreCase ("LUFS"))
+        s = s.dropLastCharacters (4).trim();
+
+    // Optional sign, digits, at most one decimal point, at least one digit, nothing else.
+    const auto body = s.startsWithChar ('-') || s.startsWithChar ('+') ? s.substring (1) : s;
+    if (body.isEmpty() || ! body.containsOnly ("0123456789.") || ! body.containsAnyOf ("0123456789")
+        || body.indexOfChar ('.') != body.lastIndexOfChar ('.'))
+        return std::nullopt;
+
+    const float typed = s.getFloatValue();
+    const float value = typed > 0.0f ? -typed : typed;    // a target is always negative
+    return juce::jlimit (-30.0f, -6.0f, value);
 }
