@@ -2,6 +2,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <cmath>
+#include <limits>
 #include "LoudnessMeter.h"
 #include "SignalHelpers.h"
 
@@ -141,4 +142,17 @@ TEST_CASE("extra channels beyond stereo are ignored, not read out of bounds")
     const float* chans[2] = { s.data(), s.data() };
     m.process (chans, 3, static_cast<int> (s.size()));   // claims 3 channels; only 2 exist
     CHECK(m.integratedLufs() == Approx(-23.0).margin(0.1));
+}
+
+TEST_CASE("the meter recovers after NaN or inf input")
+{
+    for (float bad : { std::nanf (""), std::numeric_limits<float>::infinity() })
+    {
+        auto m = prepared (48000.0);
+        std::vector<float> poison (480, 0.0f);
+        poison[100] = bad;
+        feed (m, poison, 2);
+        feedSegments (m, 48000.0, { { -23.0, 20.0 } });
+        CHECK(m.integratedLufs() == Approx(-23.0).margin(0.1));
+    }
 }

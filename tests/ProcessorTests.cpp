@@ -254,12 +254,11 @@ TEST_CASE("a mono bus measures a mono signal")
 TEST_CASE("a NaN in the input does not poison the reading")
 {
     Rig rig;
-    rig.run (-23.0, 5.0);
     juce::AudioBuffer<float> buffer (2, 512);
     buffer.clear();
     buffer.setSample (0, 10, std::nanf (""));
     rig.proc.processBlock (buffer, rig.midi);
     rig.head.position += 512;
-    rig.run (-23.0, 10.0);
+    rig.run (-23.0, 10.0);                                   // everything after the NaN must still be measured
     CHECK(rig.proc.integratedLufs() == Approx(-23.0f).margin(0.1));
 }
