@@ -1,0 +1,144 @@
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <cmath>
+#include "LoudnessMeter.h"
+#include "SignalHelpers.h"
+
+using namespace lufs;
+using namespace testsig;
+using Catch::Approx;
+
+namespace {
+LoudnessMeter prepared (double fs, int channels = 2)
+{
+    LoudnessMeter m;
+    m.prepare (fs, channels);
+    return m;
+}
+}
+
+TEST_CASE("48k shelf coefficients match BS.1770")
+{
+    const auto c = detail::shelfCoefficients (48000.0);
+    CHECK(c[0] == Approx( 1.53512485958697).margin(1e-9));
+    CHECK(c[1] == Approx(-2.69169618940638).margin(1e-9));
+    CHECK(c[2] == Approx( 1.19839281085285).margin(1e-9));
+    CHECK(c[3] == Approx(-1.69065929318241).margin(1e-9));
+    CHECK(c[4] == Approx( 0.73248077421585).margin(1e-9));
+}
+
+TEST_CASE("EBU 3341 case 1: -23 dBFS 20 s -> -23.0")
+{
+    const double fs = GENERATE(44100.0, 48000.0, 96000.0);
+    auto m = prepared (fs);
+    feedSegments (m, fs, { { -23.0, 20.0 } });
+    CHECK(m.integratedLufs() == Approx(-23.0).margin(0.1));
+}
+
+TEST_CASE("EBU 3341 case 2: -33 dBFS 20 s -> -33.0")
+{
+    const double fs = GENERATE(44100.0, 48000.0, 96000.0);
+    auto m = prepared (fs);
+    feedSegments (m, fs, { { -33.0, 20.0 } });
+    CHECK(m.integratedLufs() == Approx(-33.0).margin(0.1));
+}
+
+TEST_CASE("EBU 3341 case 3: -36/10s, -23/60s, -36/10s -> -23.0")
+{
+    const double fs = GENERATE(44100.0, 48000.0, 96000.0);
+    auto m = prepared (fs);
+    feedSegments (m, fs, { { -36.0, 10.0 }, { -23.0, 60.0 }, { -36.0, 10.0 } });
+    CHECK(m.integratedLufs() == Approx(-23.0).margin(0.1));
+}
+
+TEST_CASE("EBU 3341 case 4: -72/10s, -36/10s, -23/60s, -36/10s, -72/10s -> -23.0")
+{
+    const double fs = GENERATE(44100.0, 48000.0, 96000.0);
+    auto m = prepared (fs);
+    feedSegments (m, fs, { { -72.0, 10.0 }, { -36.0, 10.0 }, { -23.0, 60.0 }, { -36.0, 10.0 }, { -72.0, 10.0 } });
+    CHECK(m.integratedLufs() == Approx(-23.0).margin(0.1));
+}
+
+TEST_CASE("EBU 3341 case 5: -26/20s, -20/20.1s, -26/20s -> -23.0")
+{
+    const double fs = GENERATE(44100.0, 48000.0, 96000.0);
+    auto m = prepared (fs);
+    feedSegments (m, fs, { { -26.0, 20.0 }, { -20.0, 20.1 }, { -26.0, 20.0 } });
+    CHECK(m.integratedLufs() == Approx(-23.0).margin(0.1));
+}
+
+TEST_CASE("mono -23 dBFS sine reads -26.0")
+{
+    auto m = prepared (48000.0, 1);
+    feed (m, sine (48000.0, 1000.0, -23.0, 20.0), 1);
+    CHECK(m.integratedLufs() == Approx(-26.0).margin(0.1));
+}
+
+TEST_CASE("no reading before 400 ms")
+{
+    auto m = prepared (48000.0);
+    feedSegments (m, 48000.0, { { -23.0, 0.39 } });
+    CHECK(std::isnan (m.integratedLufs()));
+}
+
+TEST_CASE("digital silence never produces a reading")
+{
+    auto m = prepared (48000.0);
+    feed (m, std::vector<float> (48000 * 30, 0.0f), 2);
+    CHECK(std::isnan (m.integratedLufs()));
+    CHECK(m.measuredSeconds() == Approx(30.0));
+}
+
+TEST_CASE("block size does not change the result")
+{
+    const auto signal = sine (48000.0, 1000.0, -23.0, 20.0);
+    auto ref = prepared (48000.0);
+    feed (ref, signal, 2, static_cast<int> (signal.size()));
+    for (int blockSize : { 1, 480, 441, 8192 })
+    {
+        auto m = prepared (48000.0);
+        feed (m, signal, 2, blockSize);
+        CHECK(m.integratedLufs() == Approx(ref.integratedLufs()).margin(0.001));
+    }
+}
+
+TEST_CASE("reset clears the measurement")
+{
+    auto m = prepared (48000.0);
+    feedSegments (m, 48000.0, { { -23.0, 20.0 } });
+    m.reset();
+    CHECK(std::isnan (m.integratedLufs()));
+    CHECK(m.measuredSeconds() == 0.0);
+    feedSegments (m, 48000.0, { { -33.0, 20.0 } });
+    CHECK(m.integratedLufs() == Approx(-33.0).margin(0.1));
+}
+
+TEST_CASE("prepare at a new sample rate resets and stays correct")
+{
+    auto m = prepared (44100.0);
+    feedSegments (m, 44100.0, { { -23.0, 20.0 } });
+    m.prepare (96000.0, 2);
+    CHECK(std::isnan (m.integratedLufs()));
+    feedSegments (m, 96000.0, { { -33.0, 20.0 } });
+    CHECK(m.integratedLufs() == Approx(-33.0).margin(0.1));
+}
+
+TEST_CASE("three hours of audio does not drift")
+{
+    auto m = prepared (44100.0);
+    const auto oneSecond = sine (44100.0, 1000.0, -23.0, 1.0);   // whole cycles: loops seamlessly
+    for (int s = 0; s < 10800; ++s)
+        feed (m, oneSecond, 2, 4096);
+    CHECK(m.integratedLufs() == Approx(-23.0).margin(0.1));
+    CHECK(m.measuredSeconds() == Approx(10800.0));
+}
+
+TEST_CASE("extra channels beyond stereo are ignored, not read out of bounds")
+{
+    auto m = prepared (48000.0, 2);
+    const auto s = sine (48000.0, 1000.0, -23.0, 5.0);
+    const float* chans[2] = { s.data(), s.data() };
+    m.process (chans, 3, static_cast<int> (s.size()));   // claims 3 channels; only 2 exist
+    CHECK(m.integratedLufs() == Approx(-23.0).margin(0.1));
+}
