@@ -109,6 +109,13 @@ void LoudnessMeter::process (const float* const* channels, int numChannels, int 
 
 void LoudnessMeter::finishSubBlock() noexcept
 {
+    if (! std::isfinite (subBlockSum_))
+    {
+        // NaN or inf in the input would otherwise stay in the filters forever.
+        for (auto& f : shelf_)    f.clear();
+        for (auto& f : highPass_) f.clear();
+    }
+
     recentSums_[static_cast<size_t> (recentIndex_)] = subBlockSum_;
     recentIndex_ = (recentIndex_ + 1) % kSubBlocks;
     recentCount_ = std::min (recentCount_ + 1, kSubBlocks);

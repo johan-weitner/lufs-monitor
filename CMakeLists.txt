@@ -15,9 +15,14 @@ FetchContent_Declare(Catch2
     GIT_REPOSITORY https://github.com/catchorg/Catch2.git
     GIT_TAG v3.16.1
     GIT_SHALLOW TRUE)
-FetchContent_MakeAvailable(Catch2)
+FetchContent_Declare(JUCE
+    GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+    GIT_TAG 9.0.7
+    GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(Catch2 JUCE)
 list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
 
 enable_testing()
 add_subdirectory(src/core)
+add_subdirectory(src/plugin)
 add_subdirectory(tests)
