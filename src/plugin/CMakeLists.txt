@@ -17,7 +17,10 @@ juce_add_plugin(LufsMonitor
 
 target_sources(LufsMonitor PRIVATE
     PluginProcessor.cpp
-    PluginEditor.cpp)
+    PluginEditor.cpp
+    ui/ArcMeter.cpp
+    ui/HistoryGraph.cpp
+    ui/Readout.cpp)
 
 target_include_directories(LufsMonitor PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -32,4 +35,5 @@ target_link_libraries(LufsMonitor
         juce::juce_audio_utils
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
+    PRIVATE
         juce::juce_recommended_warning_flags)

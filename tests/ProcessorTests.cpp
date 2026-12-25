@@ -1,15 +1,23 @@
+#include <catch2/catch_session.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 #include <cmath>
+#include <limits>
 #include <cstring>
 #include "PluginProcessor.h"
 #include "SignalHelpers.h"
 
 using Catch::Approx;
 
-namespace {
+// JUCE must be started and shut down inside main: as a static it would be torn
+// down during static destruction, after parts of JUCE have already gone.
+int main (int argc, char* argv[])
+{
+    const juce::ScopedJuceInitialiser_GUI juceInit;
+    return Catch::Session().run (argc, argv);
+}
 
-const juce::ScopedJuceInitialiser_GUI juceInit;
+namespace {
 
 struct FakePlayHead : juce::AudioPlayHead
 {
@@ -261,4 +269,145 @@ TEST_CASE("a NaN in the input does not poison the reading")
     rig.head.position += 512;
     rig.run (-23.0, 10.0);                                   // everything after the NaN must still be measured
     CHECK(rig.proc.integratedLufs() == Approx(-23.0f).margin(0.1));
+}
+
+// ---------------------------------------------------------------- editor
+
+#include "PluginEditor.h"
+
+TEST_CASE("formatLufs")
+{
+    CHECK(formatLufs (-14.23f) == "-14.2");
+    CHECK(formatLufs (-9.0f) == "-9.0");
+    CHECK(formatLufs (-0.04f) == "0.0");
+    CHECK(formatLufs (std::nanf ("")) == "--.-");
+    CHECK(formatLufs (std::numeric_limits<float>::infinity()) == "--.-");
+    CHECK(formatLufs (-std::numeric_limits<float>::infinity()) == "--.-");
+}
+
+TEST_CASE("formatDelta")
+{
+    const auto d = juce::String::fromUTF8 ("\xce\x94");
+    CHECK(formatDelta (-0.2f) == d + " -0.2 LU");
+    CHECK(formatDelta (1.26f) == d + " +1.3 LU");
+    CHECK(formatDelta (0.0f) == d + " 0.0 LU");
+    CHECK(formatDelta (-0.04f) == d + " 0.0 LU");
+    CHECK(formatDelta (0.04f) == d + " 0.0 LU");
+    CHECK(formatDelta (-12.0f) == d + " -12.0 LU");
+    CHECK(formatDelta (std::nanf ("")) == "");
+}
+
+TEST_CASE("formatTime")
+{
+    CHECK(formatTime (0.0f) == "00:00");
+    CHECK(formatTime (84.3f) == "01:24");
+    CHECK(formatTime (59.99f) == "00:59");
+    CHECK(formatTime (3725.0f) == "62:05");
+    CHECK(formatTime (-1.0f) == "00:00");
+    CHECK(formatTime (std::nanf ("")) == "00:00");
+}
+
+TEST_CASE("needlePosition")
+{
+    CHECK(needlePosition (0.0f) == Approx(0.5f));
+    CHECK(needlePosition (-8.0f) == Approx(0.0f));
+    CHECK(needlePosition (8.0f) == Approx(1.0f));
+    CHECK(needlePosition (4.0f) == Approx(0.75f));
+    CHECK(needlePosition (-20.0f) == Approx(0.0f));
+    CHECK(needlePosition (20.0f) == Approx(1.0f));
+    CHECK(needlePosition (std::nanf ("")) == Approx(0.5f));
+}
+
+namespace {
+void snapshot (LufsMonitorEditor& editor, const char* name)
+{
+    editor.refresh();
+    const auto image = editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.0f);
+    CHECK(image.getWidth() == 900);
+    CHECK(image.getHeight() == 650);
+    if (const auto dir = juce::SystemStats::getEnvironmentVariable ("LUFS_SNAPSHOT_DIR", {}); dir.isNotEmpty())
+    {
+        const auto file = juce::File (dir).getChildFile (juce::String (name) + ".png");
+        file.deleteFile();
+        juce::FileOutputStream out (file);
+        REQUIRE(out.openedOk());
+        juce::PNGImageFormat().writeImageToStream (image, out);
+    }
+}
+
+void setTarget (LufsMonitorProcessor& proc, float lufs)
+{
+    auto* param = proc.apvts.getParameter ("target");
+    param->setValueNotifyingHost (param->convertTo0to1 (lufs));
+}
+}
+
+TEST_CASE("editor constructs, paints and destroys headlessly")
+{
+    Rig rig;
+    std::unique_ptr<juce::AudioProcessorEditor> base (rig.proc.createEditor());
+    auto* editor = dynamic_cast<LufsMonitorEditor*> (base.get());
+    REQUIRE(editor != nullptr);
+    CHECK(editor->getWidth() == 900);
+    CHECK(editor->getHeight() == 650);
+    CHECK_FALSE(editor->isResizable());
+
+    snapshot (*editor, "1-no-reading");
+
+    rig.run (-14.2, 84.0);                       // on target
+    snapshot (*editor, "2-on-target");
+
+    setTarget (rig.proc, -11.5f);                // 2.7 LU under: yellow
+    snapshot (*editor, "3-under");
+
+    setTarget (rig.proc, -30.0f);                // far over: red, needle clamped
+    rig.head.playing = false;
+    rig.run (-14.2, 0.1);
+    snapshot (*editor, "4-over-paused");
+}
+
+TEST_CASE("the reset button clears the measurement")
+{
+    Rig rig;
+    rig.run (-23.0, 5.0);
+    std::unique_ptr<juce::AudioProcessorEditor> editor (rig.proc.createEditor());
+    juce::TextButton* reset = nullptr;
+    for (auto* child : editor->getChildren())
+        if (auto* b = dynamic_cast<juce::TextButton*> (child); b != nullptr && b->getButtonText() == "Reset")
+            reset = b;
+    REQUIRE(reset != nullptr);
+    reset->onClick();
+    rig.run (-23.0, 0.01);
+    CHECK(rig.proc.measuredSeconds() < 0.1f);
+}
+
+TEST_CASE("the plus and minus buttons step the target by 0.1 and stop at the limits")
+{
+    Rig rig;
+    std::unique_ptr<juce::AudioProcessorEditor> editor (rig.proc.createEditor());
+    auto find = [&] (const char* text)
+    {
+        juce::TextButton* found = nullptr;
+        for (auto* child : editor->getChildren())
+            if (auto* b = dynamic_cast<juce::TextButton*> (child); b != nullptr && b->getButtonText() == text)
+                found = b;
+        return found;
+    };
+    auto* plus = find ("+");
+    auto* minus = find ("-");
+    REQUIRE(plus != nullptr);
+    REQUIRE(minus != nullptr);
+
+    plus->onClick();
+    CHECK(rig.proc.targetLufs() == Approx(-13.9f).margin(0.001));
+    minus->onClick();
+    minus->onClick();
+    CHECK(rig.proc.targetLufs() == Approx(-14.1f).margin(0.001));
+
+    setTarget (rig.proc, -6.0f);
+    plus->onClick();
+    CHECK(rig.proc.targetLufs() == Approx(-6.0f));
+    setTarget (rig.proc, -30.0f);
+    minus->onClick();
+    CHECK(rig.proc.targetLufs() == Approx(-30.0f));
 }
