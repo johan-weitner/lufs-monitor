@@ -18,13 +18,19 @@ juce_add_plugin(LufsMonitor
 target_sources(LufsMonitor PRIVATE
     PluginProcessor.cpp
     PluginEditor.cpp
+    OfflineRenderer.cpp
+    PluginSlot.cpp
+    AutoGain.cpp
     ui/ArcMeter.cpp
     ui/HistoryGraph.cpp
+    ui/HostedWindow.cpp
+    ui/LimiterStrip.cpp
     ui/Readout.cpp)
 
 target_include_directories(LufsMonitor PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 target_compile_definitions(LufsMonitor PUBLIC
+    JUCE_PLUGINHOST_VST3=1
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0)

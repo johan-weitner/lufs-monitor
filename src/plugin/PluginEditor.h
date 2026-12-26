@@ -3,6 +3,7 @@
 #include "PluginProcessor.h"
 #include "ui/ArcMeter.h"
 #include "ui/HistoryGraph.h"
+#include "ui/LimiterStrip.h"
 #include "ui/Readout.h"
 
 /** Reads a typed target: accepts a decimal comma, a trailing "LUFS", a Unicode
@@ -15,7 +16,7 @@ class LufsMonitorEditor final : public juce::AudioProcessorEditor,
                                 private juce::Timer
 {
 public:
-    static constexpr int kWidth = 900, kHeight = 650;
+    static constexpr int kWidth = 900, kHeight = 650 + LimiterStrip::kHeight;
 
     explicit LufsMonitorEditor (LufsMonitorProcessor&);
     ~LufsMonitorEditor() override;
@@ -26,6 +27,8 @@ public:
     /** What the display currently says, for checks that do not need a screen. */
     bool showsMeasuring() const noexcept { return shownMeasuring_; }
     juce::String shownReadingText() const;
+
+    LimiterStrip& strip() noexcept { return limiterStrip_; }
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -46,6 +49,7 @@ private:
     Readout readout_;
     ArcMeter arcMeter_;
     HistoryGraph historyGraph_;
+    LimiterStrip limiterStrip_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> targetAttachment_;
 
     static constexpr int kStaleTicks = 6;          // ~200 ms of timer ticks without an audio callback
