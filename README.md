@@ -8,6 +8,8 @@ It can also get you there. Load your limiter inside LUFS Monitor, press Auto,
 play the song once, and it finds the limiter setting that puts the song on
 target. Without a limiter loaded, the audio passes through untouched.
 
+![screenshot](./screenshot.png)
+
 ## Auto
 
 1. **Load plugin** and pick your limiter. It now runs inside LUFS Monitor, so
