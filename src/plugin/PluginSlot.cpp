@@ -187,6 +187,13 @@ juce::AudioProcessorParameter* PluginSlot::findControl (const juce::String& id) 
     return instance_ != nullptr ? findControlIn (*instance_, id) : nullptr;
 }
 
+juce::String PluginSlot::valueText (const juce::AudioProcessorParameter& p, float normalisedValue)
+{
+    const auto text = p.getText (normalisedValue, 32).trim();
+    const auto unit = p.getLabel().trim();
+    return unit.isEmpty() || text.endsWithIgnoreCase (unit) ? text : text + " " + unit;
+}
+
 void PluginSlot::prepare (juce::AudioChannelSet layout, double sampleRate, int blockSize)
 {
     const juce::ScopedLock sl (structureLock_);

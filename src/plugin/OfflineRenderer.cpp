@@ -4,6 +4,12 @@
 
 namespace lufs {
 
+void prepareForRender (juce::AudioProcessor& processor, double sampleRate, int blockSize)
+{
+    processor.releaseResources();
+    processor.prepareToPlay (sampleRate, blockSize);
+}
+
 RenderResult renderLoudness (juce::AudioProcessor& processor,
                              juce::AudioProcessorParameter& parameter,
                              float normalisedValue,
@@ -13,8 +19,6 @@ RenderResult renderLoudness (juce::AudioProcessor& processor,
 {
     const juce::ScopedNoDenormals noDenormals;
 
-    processor.releaseResources();
-    processor.prepareToPlay (capture.sampleRate(), blockSize);
     parameter.setValue (normalisedValue);
 
     const int channels = capture.numChannels();

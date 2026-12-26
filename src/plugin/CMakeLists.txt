@@ -20,6 +20,7 @@ target_sources(LufsMonitor PRIVATE
     PluginEditor.cpp
     OfflineRenderer.cpp
     PluginSlot.cpp
+    AutoGain.cpp
     ui/ArcMeter.cpp
     ui/HistoryGraph.cpp
     ui/Readout.cpp)

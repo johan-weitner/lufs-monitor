@@ -55,6 +55,8 @@ public:
     juce::AudioProcessorParameter* findControl (const juce::String& id) const;
     static juce::AudioProcessorParameter* findControlIn (juce::AudioProcessor&, const juce::String& id);
     static juce::String controlId (const juce::AudioProcessorParameter&);
+    /** The control's own text for a normalised value, with its unit: "7.4 dB". */
+    static juce::String valueText (const juce::AudioProcessorParameter&, float normalisedValue);
 
     void prepare (juce::AudioChannelSet layout, double sampleRate, int blockSize);
     void release();
