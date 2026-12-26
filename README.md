@@ -83,7 +83,6 @@ LUFS_REAL_LIMITER="/Library/Audio/Plug-Ins/VST3/Limit Pro.vst3" build/tests/lufs
   recording and target search. No JUCE dependency, so it can also run offline.
 - `src/plugin` — JUCE processor and editor, plugin hosting, Auto.
 - `tests` — Catch2 tests, including the EBU Tech 3341 integrated-loudness cases.
-- `docs/superpowers` — design and build plan.
 
 ## Licence note
 
