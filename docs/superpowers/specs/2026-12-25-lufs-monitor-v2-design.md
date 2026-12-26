@@ -142,7 +142,8 @@ A session's saved control always wins over 1.
   (Master Plan 2), " — is Gain Match on?" (Limit Pro). For other plugins a
   falling control is legitimate (a threshold) and is searched normally.
 - **Failed** reasons: the two above, "Recording too short", "Recording is silent",
-  "Plugin could not be copied for the search", "Sample rate changed — record
+  "Plugin could not be copied for the search", "Mode has no setting inside this range" (a stepped
+  control, refused before recording), "Sample rate changed — record
   again", "Ran out of memory while recording". On Failed the control keeps
   its value from before Auto.
 - Changing the target after Done does not re-run the search; press Auto
