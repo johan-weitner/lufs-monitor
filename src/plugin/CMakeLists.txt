@@ -18,6 +18,7 @@ juce_add_plugin(LufsMonitor
 target_sources(LufsMonitor PRIVATE
     PluginProcessor.cpp
     PluginEditor.cpp
+    OfflineRenderer.cpp
     ui/ArcMeter.cpp
     ui/HistoryGraph.cpp
     ui/Readout.cpp)
