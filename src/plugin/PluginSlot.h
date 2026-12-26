@@ -65,6 +65,7 @@ public:
     /** Audio thread. Processes in place. Returns false and leaves the buffer
         alone when there is nothing to run or the plugin is just being swapped. */
     bool process (juce::AudioBuffer<float>&, bool bypassed, juce::AudioPlayHead* = nullptr) noexcept;
+    double tailSeconds() const noexcept                     { return tail_.load (std::memory_order_relaxed); }
     int latencySamples() const noexcept                     { return latency_.load (std::memory_order_relaxed); }
 
 private:
@@ -89,9 +90,11 @@ private:
     juce::CriticalSection structureLock_;       // load/unload/prepare/release against each other
     juce::SpinLock processLock_;                // held briefly around a swap; the audio thread only tries it
     int preparedBlockSize_ = 0;
+    std::atomic<bool> hasInstance_ { false };
     std::atomic<bool> runnable_ { false };
     std::atomic<bool> nonRealtime_ { false };
     std::atomic<int> latency_ { 0 };
+    std::atomic<double> tail_ { 0.0 };
     int notifiedLatency_ = 0;                   // message thread
     std::atomic<int> touchedParameter_ { -1 };
 

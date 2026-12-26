@@ -114,6 +114,7 @@ void PluginSlot::swapIn (std::unique_ptr<juce::AudioPluginInstance> next, bool r
     {
         const juce::SpinLock::ScopedLockType pl (processLock_);
         std::swap (instance_, next);
+        hasInstance_.store (instance_ != nullptr);
         preparedBlockSize_ = blockSize;
         runnable_.store (runnable, std::memory_order_release);
     }
@@ -196,6 +197,12 @@ juce::String PluginSlot::valueText (const juce::AudioProcessorParameter& p, floa
 
 void PluginSlot::prepare (juce::AudioChannelSet layout, double sampleRate, int blockSize)
 {
+    // Preparing a hosted VST3 waits for the message thread. Take that lock before
+    // ours, or a message-thread caller waiting for ours would deadlock with it.
+    std::unique_ptr<juce::MessageManagerLock> messageLock;
+    if (hasInstance_.load())
+        messageLock = std::make_unique<juce::MessageManagerLock>();
+
     const juce::ScopedLock sl (structureLock_);
     if (instance_ != nullptr)
     {
@@ -267,6 +274,8 @@ bool PluginSlot::process (juce::AudioBuffer<float>& buffer, bool bypassed, juce:
 void PluginSlot::updateLatency()
 {
     latency_.store (instance_ != nullptr && canRun() ? juce::jmax (0, instance_->getLatencySamples()) : 0);
+
+    tail_.store (instance_ != nullptr && canRun() ? instance_->getTailLengthSeconds() : 0.0);
 
     if (! juce::MessageManager::existsAndIsCurrentThread())
     {

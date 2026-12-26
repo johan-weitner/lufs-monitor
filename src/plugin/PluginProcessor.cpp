@@ -1,9 +1,12 @@
 #include "PluginProcessor.h"
+#include "KnownPlugins.h"
 #include "PluginEditor.h"
 #include <cmath>
 #include <limits>
 
 namespace {
+
+constexpr const char* kHostedTag = "HOSTED";
 
 juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 {
@@ -33,6 +36,8 @@ LufsMonitorProcessor::LufsMonitorProcessor()
     meter_.prepare (48000.0, 2);
 }
 
+LufsMonitorProcessor::~LufsMonitorProcessor() = default;
+
 float LufsMonitorProcessor::targetLufs() const noexcept      { return target_->load (std::memory_order_relaxed); }
 float LufsMonitorProcessor::integratedLufs() const noexcept  { return integrated_.load (std::memory_order_relaxed); }
 float LufsMonitorProcessor::measuredSeconds() const noexcept { return seconds_.load (std::memory_order_relaxed); }
@@ -41,8 +46,12 @@ void  LufsMonitorProcessor::requestReset() noexcept          { resetRequested_.s
 bool  LufsMonitorProcessor::isResetPending() const noexcept  { return resetRequested_.load (std::memory_order_relaxed); }
 std::uint32_t LufsMonitorProcessor::blockCounter() const noexcept { return blockCounter_.load (std::memory_order_relaxed); }
 
-void LufsMonitorProcessor::prepareToPlay (double sampleRate, int)
+void LufsMonitorProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
+    slot_.prepare (getChannelLayoutOfBus (true, 0), sampleRate, samplesPerBlock);
+    setLatencySamples (slot_.latencySamples());
+    autoGain_.prepare (sampleRate, juce::jmax (1, getTotalNumInputChannels()));
+
     meter_.prepare (sampleRate, juce::jmax (1, getTotalNumInputChannels()));
     historyInterval_ = juce::jmax (1, juce::roundToInt (sampleRate / 10.0));
     tracker_.forget();
@@ -73,7 +82,7 @@ void LufsMonitorProcessor::publish() noexcept
 
 void LufsMonitorProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
-    // The buffer is only ever read: the plugin is a meter and must not change the audio.
+    // Only the hosted plugin writes to the buffer. With an empty slot the audio is untouched.
     const juce::ScopedNoDenormals noDenormals;
     const int numSamples = buffer.getNumSamples();
 
@@ -98,10 +107,13 @@ void LufsMonitorProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
     if (action == lufs::TransportAction::ResetThenMeasure)
         clearMeasurement();
 
+    const int channels = juce::jmin (buffer.getNumChannels(), getTotalNumInputChannels());
+    autoGain_.audioBlock (buffer.getArrayOfReadPointers(), channels, numSamples, hasTransport, isPlaying, action);
+    slot_.process (buffer, false, getPlayHead());
+
     const bool measure = action != lufs::TransportAction::Pause;
     if (measure && numSamples > 0)
     {
-        const int channels = juce::jmin (buffer.getNumChannels(), getTotalNumInputChannels());
         meter_.process (buffer.getArrayOfReadPointers(), channels, numSamples);
 
         samplesSinceHistoryPoint_ += numSamples;
@@ -125,6 +137,7 @@ void LufsMonitorProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
 void LufsMonitorProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     AudioProcessor::processBlockBypassed (buffer, midi);
+    slot_.process (buffer, true, getPlayHead());        // keeps the reported latency true
 
     // Bypassed audio is not measured, but the display must say so and Reset must still work.
     applyPendingReset();
@@ -147,19 +160,268 @@ juce::AudioProcessorEditor* LufsMonitorProcessor::createEditor()
     return new LufsMonitorEditor (*this);
 }
 
+void LufsMonitorProcessor::setNonRealtime (bool nonRealtime) noexcept
+{
+    AudioProcessor::setNonRealtime (nonRealtime);
+    slot_.setNonRealtime (nonRealtime);
+}
+
+//==============================================================================
+bool LufsMonitorProcessor::loadHosted (const juce::PluginDescription& description, juce::String& error)
+{
+    if (beforeSlotChange)
+        beforeSlotChange();
+
+    const double rate = getSampleRate() > 0.0 ? getSampleRate() : 48000.0;
+    const int block = getBlockSize() > 0 ? getBlockSize() : 512;
+    if (! slot_.load (description, getChannelLayoutOfBus (true, 0), rate, block, {}, error))
+    {
+        lastLoadError_ = error;
+        return false;
+    }
+
+    autoGain_.slotChanged();
+    lastLoadError_.clear();
+
+    juce::String chosen;
+    if (const auto* known = lufs::findKnownPlugin (slot_.name()))
+        for (const auto* control : slot_.controls())
+            if (control->getName (64) == known->control)
+                chosen = lufs::PluginSlot::controlId (*control);
+
+    {
+        const juce::ScopedLock lock (stateLock_);
+        hostedXml_.reset();
+        missingName_.clear();
+        controlId_ = chosen;
+        controlRange_ = { 0.0f, 1.0f };
+    }
+    learning_ = chosen.isEmpty();
+    markSessionChanged();
+    return true;
+}
+
+void LufsMonitorProcessor::removeHosted()
+{
+    if (beforeSlotChange)
+        beforeSlotChange();
+
+    autoGain_.slotChanged();
+    slot_.unload();
+    lastLoadError_.clear();
+    learning_ = false;
+    {
+        const juce::ScopedLock lock (stateLock_);
+        hostedXml_.reset();
+        missingName_.clear();
+        controlId_.clear();
+        controlRange_ = { 0.0f, 1.0f };
+    }
+    markSessionChanged();
+}
+
+juce::String LufsMonitorProcessor::missingPluginName() const
+{
+    const juce::ScopedLock lock (stateLock_);
+    return missingName_;
+}
+
+juce::String LufsMonitorProcessor::controlId() const
+{
+    const juce::ScopedLock lock (stateLock_);
+    return controlId_;
+}
+
+void LufsMonitorProcessor::setControlId (const juce::String& id)
+{
+    learning_ = false;
+    if (id == controlId())
+        return;
+
+    autoGain_.cancel();
+    {
+        const juce::ScopedLock lock (stateLock_);
+        controlId_ = id;
+        controlRange_ = { 0.0f, 1.0f };
+    }
+    markSessionChanged();
+}
+
+juce::Range<float> LufsMonitorProcessor::controlRange() const
+{
+    const juce::ScopedLock lock (stateLock_);
+    return controlRange_;
+}
+
+namespace {
+juce::Range<float> validRange (juce::Range<float> range)
+{
+    constexpr float kNarrowest = 0.001f;
+    const float lo = juce::jlimit (0.0f, 1.0f - kNarrowest, range.getStart());
+    return { lo, juce::jlimit (lo + kNarrowest, 1.0f, range.getEnd()) };
+}
+}
+
+void LufsMonitorProcessor::setControlRange (juce::Range<float> range)
+{
+    range = validRange (range);
+    {
+        const juce::ScopedLock lock (stateLock_);
+        if (controlRange_ == range)
+            return;
+        controlRange_ = range;
+    }
+    markSessionChanged();
+}
+
+bool LufsMonitorProcessor::startAuto()
+{
+    const auto id = controlId();
+    const auto range = controlRange();
+    lufs::AutoRequest request { id, range.getStart(), range.getEnd(), targetLufs(), false, {} };
+
+    const auto* control = slot_.findControl (id);
+    const auto* known = lufs::findKnownPlugin (slot_.name());
+    if (control != nullptr && known != nullptr && control->getName (64) == known->control)
+    {
+        request.expectRising = true;
+        request.controlHint = known->hint;
+    }
+    return autoGain_.arm (request);
+}
+
+void LufsMonitorProcessor::slotLatencyChanged (int samples)
+{
+    setLatencySamples (samples);
+}
+
+void LufsMonitorProcessor::slotControlTouched (const juce::String& id)
+{
+    if (learning_)
+        setControlId (id);
+    markSessionChanged();       // the hosted plugin's settings are part of our state
+}
+
+void LufsMonitorProcessor::markSessionChanged()
+{
+    updateHostDisplay (ChangeDetails{}.withNonParameterStateChanged (true));
+}
+
+//==============================================================================
+std::unique_ptr<juce::XmlElement> LufsMonitorProcessor::createHostedXml() const
+{
+    // Outside the lock: off the message thread, a hosted plugin waits for the
+    // message thread here, which may itself be waiting for our lock.
+    const auto pluginState = slot_.saveState();
+
+    const juce::ScopedLock lock (stateLock_);
+    if (hostedXml_ != nullptr)
+        return std::make_unique<juce::XmlElement> (*hostedXml_);
+    if (! slot_.isLoaded())
+        return nullptr;
+
+    auto xml = std::make_unique<juce::XmlElement> (kHostedTag);
+    xml->setAttribute ("controlId", controlId_);
+    xml->setAttribute ("rangeLo", controlRange_.getStart());
+    xml->setAttribute ("rangeHi", controlRange_.getEnd());
+    xml->addChildElement (slot_.description().createXml().release());
+    xml->createNewChildElement ("STATE")->addTextElement (pluginState.toBase64Encoding());
+    return xml;
+}
+
 void LufsMonitorProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     if (const auto xml = apvts.copyState().createXml())
+    {
+        if (auto hosted = createHostedXml())
+            xml->addChildElement (hosted.release());
         copyXmlToBinary (*xml, destData);
+    }
 }
 
 void LufsMonitorProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
     if (data == nullptr || sizeInBytes <= 0)
         return;
-    if (const auto xml = getXmlFromBinary (data, sizeInBytes))
-        if (xml->hasTagName (apvts.state.getType()))
-            apvts.replaceState (juce::ValueTree::fromXml (*xml));
+    const auto xml = getXmlFromBinary (data, sizeInBytes);
+    if (xml == nullptr || ! xml->hasTagName (apvts.state.getType()))
+        return;
+
+    std::unique_ptr<juce::XmlElement> hosted;
+    if (auto* child = xml->getChildByName (kHostedTag))
+    {
+        hosted = std::make_unique<juce::XmlElement> (*child);
+        xml->removeChildElement (child, true);      // must not end up in the parameter tree
+    }
+    apvts.replaceState (juce::ValueTree::fromXml (*xml));
+
+    {
+        const juce::ScopedLock lock (stateLock_);
+        hostedXml_ = std::move (hosted);
+        missingName_.clear();
+    }
+
+    // Plugins may only be created on the message thread.
+    if (juce::MessageManager::existsAndIsCurrentThread())
+        restoreHosted();
+    else
+        juce::MessageManager::callAsync ([this, alive = std::weak_ptr<bool> (alive_)]
+                                         { if (! alive.expired()) restoreHosted(); });
+}
+
+void LufsMonitorProcessor::restoreHosted()
+{
+    std::unique_ptr<juce::XmlElement> xml;
+    {
+        const juce::ScopedLock lock (stateLock_);
+        if (hostedXml_ != nullptr)
+            xml = std::make_unique<juce::XmlElement> (*hostedXml_);
+    }
+
+    if (beforeSlotChange)
+        beforeSlotChange();
+    autoGain_.slotChanged();
+    lastLoadError_.clear();
+    learning_ = false;
+
+    juce::PluginDescription description;
+    juce::MemoryBlock state;
+    if (xml != nullptr)
+    {
+        for (const auto* child : xml->getChildIterator())
+        {
+            if (child->hasTagName ("STATE"))
+                state.fromBase64Encoding (child->getAllSubText());
+            else
+                description.loadFromXml (*child);
+        }
+    }
+
+    const double rate = getSampleRate() > 0.0 ? getSampleRate() : 48000.0;
+    const int block = getBlockSize() > 0 ? getBlockSize() : 512;
+    const bool loaded = xml != nullptr
+                     && slot_.load (description, getChannelLayoutOfBus (true, 0), rate, block, state, lastLoadError_);
+    if (! loaded)
+        slot_.unload();
+
+    const juce::ScopedLock lock (stateLock_);
+    controlId_.clear();
+    controlRange_ = { 0.0f, 1.0f };
+    if (loaded)
+    {
+        hostedXml_.reset();
+        const auto id = xml->getStringAttribute ("controlId");
+        if (slot_.findControl (id) != nullptr)
+        {
+            controlId_ = id;
+            controlRange_ = validRange ({ (float) xml->getDoubleAttribute ("rangeLo", 0.0), (float) xml->getDoubleAttribute ("rangeHi", 1.0) });
+        }
+        learning_ = controlId_.isEmpty();
+    }
+    else if (xml != nullptr)
+    {
+        missingName_ = description.name.isNotEmpty() ? description.name : juce::String ("unknown plugin");
+    }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

@@ -1,12 +1,17 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <atomic>
 #include <cmath>
+#include <thread>
+#include "AutoGain.h"
 #include "CaptureBuffer.h"
 #include "KnownPlugins.h"
 #include "OfflineRenderer.h"
+#include "PluginProcessor.h"
 #include "PluginSlot.h"
 #include "Pump.h"
 #include "SignalHelpers.h"
+#include "TransportTracker.h"
 #include "fixtures/TestLimiter/TestLimiter.h"
 
 using Catch::Approx;
@@ -34,6 +39,7 @@ struct RenderRig
 
     RenderResult render (float gain, int blockSize = 512, std::function<bool()> cancel = never)
     {
+        prepareForRender (limiter, capture.sampleRate(), blockSize);
         return renderLoudness (limiter, *limiter.getParameters()[0], gain, capture, blockSize, cancel);
     }
 };
@@ -253,6 +259,21 @@ TEST_CASE("slot: a layout change the plugin rejects passes audio through until i
     CHECK(rig.steadyOutput (0.1f) == Approx (0.1995f).margin (0.001f));
 }
 
+TEST_CASE("slot: preparing from another thread does not deadlock with the message thread")
+{
+    SlotRig rig;
+    REQUIRE(rig.load());
+    for (int i = 0; i < 20; ++i)
+    {
+        std::atomic<bool> done { false };
+        std::thread host ([&] { rig.slot.prepare (stereo, 48000.0, 256); done = true; });
+        rig.slot.setNonRealtime (false);        // wants the same lock
+        REQUIRE(testsig::pumpUntil ([&] { return done.load(); }, 5000));
+        host.join();
+    }
+    CHECK(rig.slot.canRun());
+}
+
 TEST_CASE("slot: state round trip restores parameter values")
 {
     SlotRig rig;
@@ -333,4 +354,606 @@ TEST_CASE("known plugins: Master Plan 2 and Limit Pro, by exact name")
     CHECK(juce::String (findKnownPlugin ("Limit Pro")->control) == "Gain");
     CHECK(findKnownPlugin ("Limit Go") == nullptr);
     CHECK(findKnownPlugin ("") == nullptr);
+}
+
+//==============================================================================
+namespace {
+
+const juce::String dash = juce::String::fromUTF8 ("\xe2\x80\x94");
+const juce::String minus = juce::String::fromUTF8 ("\xe2\x88\x92");
+const juce::String ellipsis = juce::String::fromUTF8 ("\xe2\x80\xa6");
+
+/** A slot with TestLimiter and an AutoGain, driven the way the processor does. */
+struct AutoRig : SlotRig
+{
+    AutoGain autoGain { slot };
+    TransportTracker tracker;
+    std::int64_t position = 0;
+    double fs = 48000.0;
+
+    AutoRig()
+    {
+        REQUIRE(load());
+        autoGain.prepare (fs, 2);
+    }
+
+    bool arm (int controlIndex = 0, float lo = 0.0f, float hi = 1.0f, float target = -14.0f, bool expectRising = false)
+    {
+        return autoGain.arm ({ PluginSlot::controlId (control (controlIndex)), lo, hi, target, expectRising, "hint?" });
+    }
+
+    AutoState state() const { return autoGain.snapshot().state; }
+
+    void block (const juce::AudioBuffer<float>& in, bool playing, bool hasTransport = true)
+    {
+        const int n = in.getNumSamples();
+        const auto action = tracker.update (hasTransport, playing, position, n);
+        autoGain.audioBlock (in.getArrayOfReadPointers(), in.getNumChannels(), n, hasTransport, playing, action);
+        if (playing)
+            position += n;
+    }
+
+    void feed (double seconds, double dbfs, bool playing = true, bool hasTransport = true)
+    {
+        const auto second = testsig::sine (fs, 1000.0, dbfs, 1.0);
+        juce::AudioBuffer<float> in (2, 480);
+        const int blocks = (int) std::lround (seconds * 100.0);
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (int c = 0; c < 2; ++c)
+                in.copyFrom (c, 0, second.data() + (b % 100) * 480, 480);
+            block (in, playing, hasTransport);
+            if (b % 500 == 0)
+                testsig::pump (60);     // let the 20 Hz timer run
+        }
+    }
+
+    void stop()
+    {
+        juce::AudioBuffer<float> silence (2, 480);
+        silence.clear();
+        block (silence, false);
+    }
+
+    bool waitFor (AutoState s, int timeoutMs = 20000)
+    {
+        return testsig::pumpUntil ([&] { return state() == s; }, timeoutMs);
+    }
+
+    juce::String status()
+    {
+        const auto snap = autoGain.snapshot();
+        return AutoGain::statusText (snap, PluginSlot::valueText (control (0), snap.resultValue));
+    }
+};
+
+AutoSnapshot inState (AutoState state, AutoFailure failure = AutoFailure::None)
+{
+    AutoSnapshot s;
+    s.state = state;
+    s.failure = failure;
+    s.controlName = "Gain";
+    s.controlHint = "is Gain Match on?";
+    return s;
+}
+}
+
+TEST_CASE("auto: status text matches the spec for every state")
+{
+    const auto text = [] (const AutoSnapshot& s, const char* value = "") { return AutoGain::statusText (s, value); };
+
+    CHECK(text (inState (AutoState::Idle)) == "Play the song once, then stop.");
+    CHECK(text (inState (AutoState::Armed)) == "Waiting for playback" + ellipsis);
+
+    auto s = inState (AutoState::Capturing);
+    s.capturedSeconds = 83.4;
+    CHECK(text (s) == "Recording 1:23 " + dash + " stop to finish");
+
+    s = inState (AutoState::Searching);
+    s.tryNumber = 3;
+    CHECK(text (s) == "Try 3 of 10");
+
+    s = inState (AutoState::Done);
+    s.resultLufs = -14.02f;
+    CHECK(text (s, "+7.4 dB") == "Set to +7.4 dB " + dash + " predicted " + minus + "14.0 LUFS");
+
+    s = inState (AutoState::OutOfRange);
+    s.resultLufs = -15.2f;
+    s.atRangeLimit = true;
+    CHECK(text (s, "+18.0 dB") == "Closest: " + minus + "15.2 LUFS at +18.0 dB (range limit)");
+    s.atRangeLimit = false;
+    CHECK(text (s, "B") == "Closest: " + minus + "15.2 LUFS at B");
+
+    const auto failed = [&] (AutoFailure f) { return text (inState (AutoState::Failed, f)); };
+    CHECK(failed (AutoFailure::TooShort) == "Recording too short");
+    CHECK(failed (AutoFailure::Silent) == "Recording is silent");
+    CHECK(failed (AutoFailure::CopyFailed) == "Plugin could not be copied for the search");
+    CHECK(failed (AutoFailure::SampleRateChanged) == "Sample rate changed " + dash + " record again");
+    CHECK(failed (AutoFailure::OutOfMemory) == "Ran out of memory while recording");
+    CHECK(failed (AutoFailure::NoEffect) == "Gain does not change the loudness " + dash + " is Gain Match on?");
+    CHECK(failed (AutoFailure::Quieter) == "Gain makes the song quieter " + dash + " is Gain Match on?");
+
+    auto unknown = inState (AutoState::Failed, AutoFailure::NoEffect);
+    unknown.controlHint.clear();
+    CHECK(text (unknown) == "Gain does not change the loudness");
+}
+
+TEST_CASE("auto: arm needs a plugin and a control it has")
+{
+    AutoRig rig;
+    CHECK_FALSE(rig.autoGain.arm ({ "nope", 0.0f, 1.0f, -14.0f, false, {} }));
+    const auto id = PluginSlot::controlId (rig.control (0));
+    rig.slot.unload();
+    CHECK_FALSE(rig.autoGain.arm ({ id, 0.0f, 1.0f, -14.0f, false, {} }));
+    CHECK(rig.state() == AutoState::Idle);
+}
+
+TEST_CASE("auto: full run sets the control so the song lands on target")
+{
+    AutoRig rig;
+    REQUIRE(rig.arm());
+    CHECK(rig.state() == AutoState::Armed);
+    rig.feed (0.5, -23.0, false);       // stopped: keeps waiting
+    CHECK(rig.state() == AutoState::Armed);
+    rig.feed (20.0, -23.0);
+    testsig::pump (100);
+    CHECK(rig.state() == AutoState::Capturing);
+    CHECK(rig.autoGain.snapshot().capturedSeconds == Approx (20.0).margin (0.02));
+    rig.stop();
+    REQUIRE(rig.waitFor (AutoState::Done));
+
+    const auto snap = rig.autoGain.snapshot();
+    CHECK(rig.control (0).getValue() == Approx (0.375).margin (0.006));
+    CHECK(snap.resultValue == Approx (rig.control (0).getValue()).margin (1e-5));
+    CHECK(snap.resultLufs == Approx (-14.0).margin (0.1));
+    CHECK(snap.tryNumber <= 10);
+    CHECK(rig.status().startsWith ("Set to "));
+
+    // The prediction holds for a real pass through the live plugin.
+    LoudnessMeter meter;
+    meter.prepare (48000.0, 2);
+    const auto second = testsig::sine (48000.0, 1000.0, -23.0, 1.0);
+    juce::AudioBuffer<float> buffer (2, 480);
+    for (int b = 0; b < 2000; ++b)
+    {
+        for (int c = 0; c < 2; ++c)
+            buffer.copyFrom (c, 0, second.data() + (b % 100) * 480, 480);
+        rig.slot.process (buffer, false);
+        meter.process (buffer.getArrayOfReadPointers(), 2, 480);
+    }
+    CHECK(meter.integratedLufs() == Approx (snap.resultLufs).margin (0.1));
+}
+
+TEST_CASE("auto: unreachable target ends OutOfRange at the range limit")
+{
+    AutoRig rig;
+    REQUIRE(rig.arm (0, 0.0f, 0.25f));
+    rig.feed (10.0, -23.0);
+    rig.stop();
+    REQUIRE(rig.waitFor (AutoState::OutOfRange));
+    CHECK(rig.control (0).getValue() == Approx (0.25));
+    CHECK(rig.autoGain.snapshot().resultLufs == Approx (-17.0).margin (0.1));
+    CHECK(rig.status().endsWith ("(range limit)"));
+}
+
+TEST_CASE("auto: recording shorter than 3 s fails as too short")
+{
+    AutoRig rig;
+    rig.control (0).setValue (0.2f);
+    REQUIRE(rig.arm());
+    rig.feed (2.5, -23.0);
+    rig.stop();
+    REQUIRE(rig.waitFor (AutoState::Failed));
+    CHECK(rig.autoGain.snapshot().failure == AutoFailure::TooShort);
+    CHECK(rig.control (0).getValue() == Approx (0.2f));
+}
+
+TEST_CASE("auto: silent recording fails as silent")
+{
+    AutoRig rig;
+    REQUIRE(rig.arm());
+    rig.feed (5.0, -200.0);
+    rig.stop();
+    REQUIRE(rig.waitFor (AutoState::Failed));
+    CHECK(rig.autoGain.snapshot().failure == AutoFailure::Silent);
+}
+
+TEST_CASE("auto: a control that does nothing fails and is put back")
+{
+    AutoRig rig;
+    rig.control (1).setValue (0.5f);
+    REQUIRE(rig.arm (1));
+    rig.feed (5.0, -23.0);
+    rig.stop();
+    REQUIRE(rig.waitFor (AutoState::Failed));
+    CHECK(rig.autoGain.snapshot().failure == AutoFailure::NoEffect);
+    CHECK(rig.status() == "Mode does not change the loudness " + dash + " hint?");
+    CHECK(rig.control (1).getValue() == Approx (0.5f));
+}
+
+TEST_CASE("auto: a control that falls is an error only when it should rise")
+{
+    // Match on: +g dB in, -2g dB out, so loudness goes from -23 down as Gain goes up.
+    for (const bool expectRising : { true, false })
+    {
+        AutoRig rig;
+        rig.control (2).setValueNotifyingHost (1.0f);
+        rig.steadyOutput (0.0f);
+        REQUIRE(rig.arm (0, 0.0f, 1.0f, -30.0f, expectRising));
+        rig.feed (5.0, -23.0);
+        rig.stop();
+        REQUIRE(rig.waitFor (expectRising ? AutoState::Failed : AutoState::Done));
+        if (expectRising)
+        {
+            CHECK(rig.autoGain.snapshot().failure == AutoFailure::Quieter);
+            CHECK(rig.control (0).getValue() == Approx (0.0f));
+        }
+        else
+        {
+            CHECK(rig.control (0).getValue() == Approx (7.0f / 24.0f).margin (0.006));
+        }
+    }
+}
+
+TEST_CASE("auto: a position jump ends the capture and starts the search")
+{
+    AutoRig rig;
+    REQUIRE(rig.arm());
+    rig.feed (10.0, -23.0);
+    rig.position = 0;                   // loop restart
+    rig.feed (1.0, -6.0);               // must not be part of the recording
+    REQUIRE(rig.waitFor (AutoState::Done));
+    CHECK(rig.control (0).getValue() == Approx (0.375).margin (0.006));
+}
+
+TEST_CASE("auto: without transport, capture starts on arm and ends on Finish")
+{
+    AutoRig rig;
+    REQUIRE(rig.arm());
+    rig.feed (5.0, -23.0, false, false);
+    testsig::pump (100);
+    CHECK(rig.state() == AutoState::Capturing);
+    rig.autoGain.finishCapture();
+    REQUIRE(rig.waitFor (AutoState::Done));
+}
+
+TEST_CASE("auto: cancel while searching restores the control and returns to Idle")
+{
+    AutoRig rig;
+    rig.control (0).setValue (0.1f);
+    REQUIRE(rig.arm());
+    rig.feed (60.0, -23.0);
+    rig.stop();
+    REQUIRE(rig.waitFor (AutoState::Searching));
+    rig.autoGain.cancel();
+    CHECK(rig.state() == AutoState::Idle);
+    CHECK(rig.control (0).getValue() == Approx (0.1f).margin (1e-4));
+    testsig::pump (150);
+    CHECK(rig.state() == AutoState::Idle);
+}
+
+TEST_CASE("auto: unloading the plugin while searching is safe, again and again")
+{
+    for (int i = 0; i < 10; ++i)
+    {
+        AutoRig rig;
+        REQUIRE(rig.arm());
+        rig.feed (5.0, -23.0);
+        rig.stop();
+        testsig::pumpUntil ([&] { return rig.state() != AutoState::Capturing; }, 2000);
+        rig.slot.unload();
+        rig.autoGain.slotChanged();
+        CHECK(rig.state() == AutoState::Idle);
+        testsig::pump (10);
+    }
+}
+
+TEST_CASE("auto: destroying it while capturing or searching is safe")
+{
+    for (const bool searching : { false, true })
+    {
+        AutoRig rig;
+        REQUIRE(rig.arm());
+        rig.feed (30.0, -23.0);
+        if (searching)
+        {
+            rig.stop();
+            REQUIRE(rig.waitFor (AutoState::Searching));
+        }
+    }
+    SUCCEED();
+}
+
+TEST_CASE("auto: sample-rate change while capturing fails with the right reason")
+{
+    AutoRig rig;
+    REQUIRE(rig.arm());
+    rig.feed (5.0, -23.0);
+    rig.autoGain.prepare (96000.0, 2);
+    REQUIRE(rig.waitFor (AutoState::Failed));
+    CHECK(rig.autoGain.snapshot().failure == AutoFailure::SampleRateChanged);
+}
+
+TEST_CASE("auto: re-preparing at the same rate does not disturb a capture")
+{
+    AutoRig rig;
+    REQUIRE(rig.arm());
+    rig.feed (5.0, -23.0);
+    rig.autoGain.prepare (48000.0, 2);
+    rig.stop();
+    REQUIRE(rig.waitFor (AutoState::Done));
+}
+
+//==============================================================================
+namespace {
+
+struct PlayHead : juce::AudioPlayHead
+{
+    bool playing = true;
+    juce::int64 position = 0;
+    juce::Optional<PositionInfo> getPosition() const override
+    {
+        PositionInfo info;
+        info.setIsPlaying (playing);
+        info.setTimeInSamples (position);
+        return info;
+    }
+};
+
+struct ProcessorRig
+{
+    PlayHead head;
+    LufsMonitorProcessor proc;
+    juce::String error;
+    juce::AudioBuffer<float> buffer { 2, 480 };
+
+    ProcessorRig()
+    {
+        proc.setPlayHead (&head);
+        proc.setPlayConfigDetails (2, 2, 48000.0, 480);
+        proc.prepareToPlay (48000.0, 480);
+    }
+
+    void load()
+    {
+        const auto found = proc.slot().describe (fixture(), error);
+        REQUIRE(found.size() == 1);
+        REQUIRE(proc.loadHosted (found[0], error));
+    }
+
+    juce::AudioProcessorParameter& control (int index) { return *proc.slot().controls()[index]; }
+    juce::String idOf (int index)                      { return PluginSlot::controlId (control (index)); }
+
+    /** Plays a sine; returns the output peak over the last block. */
+    float play (double seconds, double dbfs, bool pump = false)
+    {
+        const auto second = testsig::sine (48000.0, 1000.0, dbfs, 1.0);
+        juce::MidiBuffer midi;
+        for (int b = 0; b < (int) (seconds * 100.0); ++b)
+        {
+            for (int c = 0; c < 2; ++c)
+                buffer.copyFrom (c, 0, second.data() + (b % 100) * 480, 480);
+            proc.processBlock (buffer, midi);
+            if (head.playing)
+                head.position += 480;
+            if (pump && b % 500 == 0)
+                testsig::pump (60);
+        }
+        return buffer.getMagnitude (0, 480);
+    }
+
+    juce::MemoryBlock state()
+    {
+        juce::MemoryBlock m;
+        proc.getStateInformation (m);
+        return m;
+    }
+
+    void setState (const juce::MemoryBlock& m) { proc.setStateInformation (m.getData(), (int) m.getSize()); }
+};
+
+std::unique_ptr<juce::XmlElement> toXml (const juce::MemoryBlock& m)
+{
+    return juce::AudioProcessor::getXmlFromBinary (m.getData(), (int) m.getSize());
+}
+
+/** A saved state whose plugin does not exist. */
+juce::MemoryBlock goneState()
+{
+    ProcessorRig rig;
+    rig.load();
+    auto xml = toXml (rig.state());
+    auto* plugin = xml->getChildByName ("HOSTED")->getChildByName ("PLUGIN");
+    REQUIRE(plugin != nullptr);
+    plugin->setAttribute ("file", "/nonexistent/Gone.vst3");
+    plugin->setAttribute ("name", "Gone");
+    juce::MemoryBlock m;
+    juce::AudioProcessor::copyXmlToBinary (*xml, m);
+    return m;
+}
+}
+
+TEST_CASE("processor: hosted plugin is in the signal path and the meter reads its output")
+{
+    ProcessorRig rig;
+    rig.load();
+    rig.control (0).setValueNotifyingHost (0.25f);
+    const float peak = rig.play (20.0, -23.0);
+    CHECK(peak == Approx (std::pow (10.0, -17.0 / 20.0)).margin (0.002));
+    CHECK(rig.proc.integratedLufs() == Approx (-17.0).margin (0.1));
+}
+
+TEST_CASE("processor: reports the hosted plugin's latency, and zero after removal")
+{
+    ProcessorRig rig;
+    rig.load();
+    CHECK(rig.proc.getLatencySamples() == 64);
+    rig.proc.removeHosted();
+    CHECK(rig.proc.getLatencySamples() == 0);
+}
+
+TEST_CASE("processor: bypass passes the level unchanged but delayed")
+{
+    ProcessorRig rig;
+    rig.load();
+    rig.control (0).setValueNotifyingHost (1.0f);
+    juce::MidiBuffer midi;
+    rig.buffer.clear();
+    rig.proc.processBlockBypassed (rig.buffer, midi);
+    rig.buffer.clear();
+    rig.buffer.setSample (0, 0, 0.5f);
+    rig.proc.processBlockBypassed (rig.buffer, midi);
+    CHECK(rig.buffer.getSample (0, 64) == Approx (0.5f));
+    CHECK_FALSE(rig.proc.isMeasuring());
+}
+
+TEST_CASE("processor: state round trip restores plugin, its settings, control and range")
+{
+    juce::MemoryBlock saved;
+    juce::String gainId;
+    {
+        ProcessorRig rig;
+        rig.load();
+        gainId = rig.idOf (0);
+        rig.control (0).setValueNotifyingHost (0.5f);
+        rig.play (0.1, -23.0);
+        rig.proc.setControlId (gainId);
+        rig.proc.setControlRange ({ 0.1f, 0.6f });
+        saved = rig.state();
+    }
+    ProcessorRig rig;
+    rig.setState (saved);
+    REQUIRE(rig.proc.slot().name() == "TestLimiter");
+    CHECK(rig.control (0).getValue() == Approx (0.5f).margin (1e-4));
+    CHECK(rig.proc.controlId() == gainId);
+    CHECK(rig.proc.controlRange().getStart() == Approx (0.1f));
+    CHECK(rig.proc.controlRange().getEnd() == Approx (0.6f));
+    CHECK_FALSE(rig.proc.learning());
+    CHECK(rig.proc.getLatencySamples() == 64);
+}
+
+TEST_CASE("processor: v1 state loads with an empty slot and the saved target")
+{
+    juce::XmlElement v1 ("LufsMonitor");
+    auto* param = v1.createNewChildElement ("PARAM");
+    param->setAttribute ("id", "target");
+    param->setAttribute ("value", -9.5);
+    juce::MemoryBlock m;
+    juce::AudioProcessor::copyXmlToBinary (v1, m);
+
+    ProcessorRig rig;
+    rig.load();                         // a leftover plugin must go
+    rig.setState (m);
+    CHECK(rig.proc.targetLufs() == Approx (-9.5f));
+    CHECK_FALSE(rig.proc.slot().isLoaded());
+    CHECK(rig.proc.missingPluginName().isEmpty());
+}
+
+TEST_CASE("processor: state without a plugin has no HOSTED element")
+{
+    ProcessorRig rig;
+    CHECK(toXml (rig.state())->getChildByName ("HOSTED") == nullptr);
+}
+
+TEST_CASE("processor: missing plugin keeps and re-saves its saved state")
+{
+    const auto gone = goneState();
+    ProcessorRig rig;
+    rig.setState (gone);
+    CHECK_FALSE(rig.proc.slot().isLoaded());
+    CHECK(rig.proc.missingPluginName() == "Gone");
+    CHECK(rig.play (0.1, -23.0) == Approx (std::pow (10.0, -23.0 / 20.0)).margin (1e-6));
+    CHECK(toXml (rig.state())->getChildByName ("HOSTED")->toString() == toXml (gone)->getChildByName ("HOSTED")->toString());
+
+    rig.proc.removeHosted();
+    CHECK(rig.proc.missingPluginName().isEmpty());
+    CHECK(toXml (rig.state())->getChildByName ("HOSTED") == nullptr);
+}
+
+TEST_CASE("processor: startAuto runs end to end through processBlock")
+{
+    ProcessorRig rig;
+    rig.load();
+    CHECK_FALSE(rig.proc.startAuto());          // no control chosen
+    rig.proc.setControlId (rig.idOf (0));
+    REQUIRE(rig.proc.startAuto());
+    rig.play (20.0, -23.0, true);
+    rig.head.playing = false;
+    rig.play (0.05, -200.0);
+    REQUIRE(testsig::pumpUntil ([&] { return rig.proc.autoGain().snapshot().state == AutoState::Done; }, 20000));
+    CHECK(rig.control (0).getValue() == Approx (0.375).margin (0.006));
+}
+
+TEST_CASE("processor: changing the control cancels a running Auto")
+{
+    ProcessorRig rig;
+    rig.load();
+    rig.proc.setControlId (rig.idOf (0));
+    rig.proc.setControlRange ({ 0.2f, 0.4f });
+    REQUIRE(rig.proc.startAuto());
+    rig.proc.setControlId (rig.idOf (1));
+    CHECK(rig.proc.autoGain().snapshot().state == AutoState::Idle);
+    CHECK(rig.proc.controlRange() == juce::Range<float> (0.0f, 1.0f));
+}
+
+TEST_CASE("processor: moving a knob chooses the control once")
+{
+    ProcessorRig rig;
+    rig.load();
+    CHECK(rig.proc.controlId().isEmpty());
+    CHECK(rig.proc.learning());
+
+    const auto grab = [&] (int i) { rig.control (i).beginChangeGesture(); rig.control (i).endChangeGesture(); testsig::pump (50); };
+    grab (0);
+    CHECK(rig.proc.controlId() == rig.idOf (0));
+    CHECK_FALSE(rig.proc.learning());
+    grab (1);
+    CHECK(rig.proc.controlId() == rig.idOf (0));
+    rig.proc.setLearning (true);
+    grab (1);
+    CHECK(rig.proc.controlId() == rig.idOf (1));
+}
+
+TEST_CASE("processor: range is kept inside 0..1 and never empty")
+{
+    ProcessorRig rig;
+    rig.proc.setControlRange ({ -1.0f, 2.0f });
+    CHECK(rig.proc.controlRange() == juce::Range<float> (0.0f, 1.0f));
+    rig.proc.setControlRange ({ 1.0f, 1.0f });
+    CHECK(rig.proc.controlRange().getLength() > 0.0f);
+    CHECK(rig.proc.controlRange().getEnd() <= 1.0f);
+}
+
+TEST_CASE("processor: state set from another thread loads the plugin on the message thread")
+{
+    juce::MemoryBlock saved;
+    {
+        ProcessorRig rig;
+        rig.load();
+        saved = rig.state();
+    }
+    ProcessorRig rig;
+    std::thread ([&] { rig.setState (saved); }).join();
+    CHECK_FALSE(rig.proc.slot().isLoaded());
+    CHECK(toXml (rig.state())->getChildByName ("HOSTED") != nullptr);   // saving meanwhile loses nothing
+    testsig::pump (50);
+    CHECK(rig.proc.slot().isLoaded());
+
+    {
+        ProcessorRig shortLived;                // gone before the message arrives
+        std::thread ([&] { shortLived.setState (saved); }).join();
+    }
+    testsig::pump (50);
+}
+
+TEST_CASE("processor: announces that the plugin is about to go")
+{
+    ProcessorRig rig;
+    rig.load();
+    juce::AudioPluginInstance* seen = nullptr;
+    rig.proc.beforeSlotChange = [&] { seen = rig.proc.slot().instance(); };
+    auto* const instance = rig.proc.slot().instance();
+    rig.proc.removeHosted();
+    CHECK(seen == instance);
+    CHECK_FALSE(rig.proc.slot().isLoaded());
 }
