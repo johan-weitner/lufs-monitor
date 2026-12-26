@@ -23,6 +23,8 @@ target_sources(LufsMonitor PRIVATE
     AutoGain.cpp
     ui/ArcMeter.cpp
     ui/HistoryGraph.cpp
+    ui/HostedWindow.cpp
+    ui/LimiterStrip.cpp
     ui/Readout.cpp)
 
 target_include_directories(LufsMonitor PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

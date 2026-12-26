@@ -36,6 +36,11 @@ struct AutoSnapshot
     float resultLufs = kNaN;        // predicted; in Done and OutOfRange
     bool atRangeLimit = false;
     juce::String controlName, controlHint;
+
+    bool isBusy() const noexcept
+    {
+        return state == AutoState::Armed || state == AutoState::Capturing || state == AutoState::Searching;
+    }
 };
 
 /** Records one pass of the unprocessed mix, then finds the setting of one

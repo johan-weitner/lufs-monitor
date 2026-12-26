@@ -324,7 +324,7 @@ void snapshot (LufsMonitorEditor& editor, const char* name)
     editor.refresh();
     const auto image = editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.0f);
     CHECK(image.getWidth() == 900);
-    CHECK(image.getHeight() == 650);
+    CHECK(image.getHeight() == 740);
     if (const auto dir = juce::SystemStats::getEnvironmentVariable ("LUFS_SNAPSHOT_DIR", {}); dir.isNotEmpty())
     {
         const auto file = juce::File (dir).getChildFile (juce::String (name) + ".png");
@@ -349,7 +349,7 @@ TEST_CASE("editor constructs, paints and destroys headlessly")
     auto* editor = dynamic_cast<LufsMonitorEditor*> (base.get());
     REQUIRE(editor != nullptr);
     CHECK(editor->getWidth() == 900);
-    CHECK(editor->getHeight() == 650);
+    CHECK(editor->getHeight() == 740);
     CHECK_FALSE(editor->isResizable());
 
     snapshot (*editor, "1-no-reading");

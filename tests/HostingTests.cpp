@@ -7,6 +7,7 @@
 #include "CaptureBuffer.h"
 #include "KnownPlugins.h"
 #include "OfflineRenderer.h"
+#include "PluginEditor.h"
 #include "PluginProcessor.h"
 #include "PluginSlot.h"
 #include "Pump.h"
@@ -956,4 +957,274 @@ TEST_CASE("processor: announces that the plugin is about to go")
     rig.proc.removeHosted();
     CHECK(seen == instance);
     CHECK_FALSE(rig.proc.slot().isLoaded());
+}
+
+//==============================================================================
+namespace {
+
+struct EditorRig : ProcessorRig
+{
+    std::unique_ptr<juce::AudioProcessorEditor> base { proc.createEditor() };
+    LufsMonitorEditor& editor = *dynamic_cast<LufsMonitorEditor*> (base.get());
+    LimiterStrip& strip = editor.strip();
+
+    void loadFromMenu()         { strip.chooseBundle (fixture()); editor.refresh(); }
+    void chooseGain()           { strip.chooseControl (0); editor.refresh(); }
+};
+
+void saveSnapshot (LufsMonitorEditor& editor, const char* name)
+{
+    if (const auto dir = juce::SystemStats::getEnvironmentVariable ("LUFS_SNAPSHOT_DIR", {}); dir.isNotEmpty())
+    {
+        const auto file = juce::File (dir).getChildFile (juce::String (name) + ".png");
+        file.deleteFile();
+        juce::FileOutputStream out (file);
+        juce::PNGImageFormat().writeImageToStream (editor.createComponentSnapshot (editor.getLocalBounds()), out);
+    }
+}
+}
+
+TEST_CASE("strip: empty slot shows only a hint and a disabled Auto")
+{
+    EditorRig rig;
+    CHECK(rig.strip.shownPluginName().isEmpty());
+    CHECK(rig.strip.shownStatus() == "Load a limiter to set the loudness automatically.");
+    CHECK_FALSE(rig.strip.autoEnabled());
+    CHECK(rig.strip.autoButtonText() == "Auto");
+    saveSnapshot (rig.editor, "strip-empty");
+}
+
+TEST_CASE("strip: choosing a bundle loads it and lists its controls")
+{
+    EditorRig rig;
+    rig.loadFromMenu();
+    CHECK(rig.strip.shownPluginName() == "TestLimiter");
+    CHECK(rig.strip.controlNames() == juce::StringArray { "Gain", "Mode", "Match" });
+    CHECK(rig.strip.shownControl().isEmpty());
+    CHECK_FALSE(rig.strip.autoEnabled());
+    CHECK(rig.strip.shownStatus() == "Choose a control, or move its knob in the plugin.");
+}
+
+TEST_CASE("strip: a bundle that cannot be opened says so and keeps the slot")
+{
+    EditorRig rig;
+    rig.loadFromMenu();
+    rig.strip.chooseBundle (juce::File ("/nonexistent/Gone.vst3"));
+    rig.editor.refresh();
+    CHECK(rig.strip.shownStatus() == "Gone could not be opened");
+    CHECK(rig.strip.shownPluginName() == "TestLimiter");
+}
+
+TEST_CASE("strip: choosing a control enables Auto and shows the range in its units")
+{
+    EditorRig rig;
+    rig.loadFromMenu();
+    rig.chooseGain();
+    CHECK(rig.strip.shownControl() == "Gain");
+    CHECK(rig.strip.autoEnabled());
+    CHECK(rig.strip.rangeText() == "Search range  0.0 dB " + ellipsis + " 24.0 dB");
+    CHECK(rig.strip.shownStatus() == "Play the song once, then stop.");
+    saveSnapshot (rig.editor, "strip-loaded");
+}
+
+TEST_CASE("strip: moving a knob in the plugin shows up as the chosen control")
+{
+    EditorRig rig;
+    rig.loadFromMenu();
+    rig.control (2).beginChangeGesture();
+    rig.control (2).endChangeGesture();
+    testsig::pump (50);
+    rig.editor.refresh();
+    CHECK(rig.strip.shownControl() == "Match");
+    CHECK(rig.strip.autoEnabled());
+}
+
+TEST_CASE("strip: Auto turns into Cancel and back")
+{
+    EditorRig rig;
+    rig.loadFromMenu();
+    rig.chooseGain();
+    rig.strip.clickAuto();
+    rig.editor.refresh();
+    CHECK(rig.strip.autoButtonText() == "Cancel");
+    CHECK(rig.strip.shownStatus() == "Waiting for playback" + ellipsis);
+    rig.strip.clickAuto();
+    rig.editor.refresh();
+    CHECK(rig.strip.autoButtonText() == "Auto");
+    CHECK(rig.strip.shownStatus() == "Play the song once, then stop.");
+}
+
+TEST_CASE("strip: Auto turns into Finish when the host has no transport")
+{
+    EditorRig rig;
+    rig.proc.setPlayHead (nullptr);
+    rig.loadFromMenu();
+    rig.chooseGain();
+    rig.strip.clickAuto();
+    rig.play (5.0, -23.0, true);
+    testsig::pump (100);
+    rig.editor.refresh();
+    CHECK(rig.strip.autoButtonText() == "Finish");
+    rig.strip.clickAuto();
+    CHECK(testsig::pumpUntil ([&] { return rig.proc.autoGain().snapshot().state == AutoState::Done; }, 20000));
+    rig.editor.refresh();
+    CHECK(rig.strip.shownStatus().startsWith ("Set to 9."));
+    saveSnapshot (rig.editor, "strip-done");
+}
+
+TEST_CASE("strip: missing plugin is shown by name")
+{
+    const auto gone = goneState();
+    EditorRig rig;
+    rig.setState (gone);
+    rig.editor.refresh();
+    CHECK(rig.strip.shownPluginName() == "Missing: Gone");
+    CHECK(rig.strip.shownStatus() == "Could not be loaded. Its settings are kept.");
+    CHECK_FALSE(rig.strip.autoEnabled());
+    rig.strip.clickRemove();
+    rig.editor.refresh();
+    CHECK(rig.strip.shownPluginName().isEmpty());
+}
+
+TEST_CASE("strip: Open shows the hosted window and Remove closes it")
+{
+    EditorRig rig;
+    rig.loadFromMenu();
+    rig.strip.clickOpen();
+    CHECK(rig.strip.hostedWindowOpen());
+    rig.strip.clickRemove();
+    CHECK_FALSE(rig.strip.hostedWindowOpen());
+    CHECK_FALSE(rig.proc.slot().isLoaded());
+}
+
+TEST_CASE("strip: hosted window closes before the plugin is swapped from outside")
+{
+    EditorRig rig;
+    rig.loadFromMenu();
+    const auto saved = rig.state();
+    rig.strip.clickOpen();
+    rig.setState (saved);           // e.g. undo or preset change in the host
+    CHECK_FALSE(rig.strip.hostedWindowOpen());
+    CHECK(rig.proc.slot().isLoaded());
+}
+
+TEST_CASE("editor: destroying it with the hosted window open is safe")
+{
+    EditorRig rig;
+    rig.loadFromMenu();
+    rig.strip.clickOpen();
+    rig.base.reset();
+    testsig::pump (50);
+    rig.proc.removeHosted();        // must not call into the dead editor
+    CHECK_FALSE(rig.proc.slot().isLoaded());
+}
+
+TEST_CASE("editor: during a search the big readout shows the latest try")
+{
+    EditorRig rig;
+    rig.loadFromMenu();
+    rig.chooseGain();
+    rig.strip.clickAuto();
+    rig.play (120.0, -23.0, true);
+    rig.head.playing = false;
+    rig.play (0.05, -200.0);
+    const auto snap = [&] { return rig.proc.autoGain().snapshot(); };
+    REQUIRE(testsig::pumpUntil ([&] { return snap().state == AutoState::Searching && ! std::isnan (snap().lastTryLufs); }, 10000));
+    const auto before = snap();
+    rig.editor.refresh();
+    const auto after = snap();
+    if (juce::exactlyEqual (before.lastTryLufs, after.lastTryLufs))     // no new try finished in between
+        CHECK(rig.editor.shownReadingText() == formatLufs (after.lastTryLufs));
+    CHECK(rig.strip.autoButtonText() == "Cancel");
+    REQUIRE(testsig::pumpUntil ([&] { return snap().state == AutoState::Done; }, 30000));
+    rig.editor.refresh();
+    CHECK(rig.editor.shownReadingText() == formatLufs (rig.proc.integratedLufs()));
+}
+
+//==============================================================================
+// Not part of a normal run: needs a real limiter.
+//   LUFS_REAL_LIMITER="/Library/Audio/Plug-Ins/VST3/Limit Pro.vst3" lufs_plugin_tests "[real]"
+TEST_CASE("real limiter: Auto lands on target and the next playback agrees", "[.][real]")
+{
+    const auto path = juce::SystemStats::getEnvironmentVariable ("LUFS_REAL_LIMITER", {});
+    REQUIRE(path.isNotEmpty());
+
+    EditorRig rig;
+    rig.strip.chooseBundle (juce::File (path));
+    REQUIRE(rig.proc.slot().isLoaded());
+    INFO(rig.strip.shownStatus());
+    REQUIRE(rig.strip.shownControl().isNotEmpty());        // a known plugin: chosen automatically
+    rig.strip.clickOpen();
+    testsig::pump (1500);
+    CHECK(rig.strip.hostedWindowOpen());
+
+    // Drums, a pad and noise, with a quiet first half.
+    constexpr int kSeconds = 40;
+    juce::Random random (42);
+    juce::AudioBuffer<float> song (2, kSeconds * 48000);
+    float low[2] {};
+    for (int i = 0; i < song.getNumSamples(); ++i)
+    {
+        const double t = i / 48000.0, beat = std::fmod (t, 0.5);
+        const double section = t < kSeconds / 2 ? 0.5 : 1.0;
+        const double kick = 0.5 * std::exp (-beat * 18) * std::sin (345.6 * beat);
+        const double pad = 0.05 * (std::sin (1382.3 * t) + std::sin (2079.7 * t) + std::sin (2777.2 * t));
+        const double hat = 0.12 * std::exp (-std::fmod (t, 0.25) * 50);
+        for (int c = 0; c < 2; ++c)
+        {
+            const float noise = random.nextFloat() * 2 - 1;
+            low[c] = 0.9f * low[c] + 0.1f * noise;
+            song.setSample (c, i, (float) (section * (kick + pad + hat * noise + 0.12 * low[c])));
+        }
+    }
+
+    juce::MidiBuffer midi;
+    const auto playSong = [&]
+    {
+        rig.head.position = 0;
+        rig.head.playing = true;
+        for (int pos = 0; pos + 480 <= song.getNumSamples(); pos += 480)
+        {
+            for (int c = 0; c < 2; ++c)
+                rig.buffer.copyFrom (c, 0, song, c, pos, 480);
+            rig.proc.processBlock (rig.buffer, midi);
+            rig.head.position += 480;
+            if (pos % 240000 == 0)
+                testsig::pump (60);
+        }
+        rig.head.playing = false;
+        rig.buffer.clear();
+        rig.proc.processBlock (rig.buffer, midi);
+    };
+
+    for (const float target : { -14.0f, -9.0f })
+    {
+        auto* param = rig.proc.apvts.getParameter (LufsMonitorProcessor::kTargetId);
+        param->setValueNotifyingHost (param->convertTo0to1 (target));
+        rig.strip.clickAuto();
+        playSong();
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        const auto snap = [&] { return rig.proc.autoGain().snapshot(); };
+        int tries = 0;
+        REQUIRE(testsig::pumpUntil ([&] { tries = juce::jmax (tries, snap().tryNumber); return ! snap().isBusy(); }, 40000));
+        const auto ms = juce::Time::getMillisecondCounterHiRes() - t0;
+        rig.editor.refresh();
+        const auto status = rig.strip.shownStatus();
+        REQUIRE(snap().state == AutoState::Done);
+        CHECK(snap().resultLufs == Approx (target).margin (0.1));
+
+        playSong();
+        std::printf ("%s: target %.1f, \"%s\", next playback %.2f, %d tries, %.1f s\n", rig.strip.shownPluginName().toRawUTF8(),
+                     target, status.toRawUTF8(), rig.proc.integratedLufs(), tries, ms / 1000.0);
+        CHECK(rig.proc.integratedLufs() == Approx (snap().resultLufs).margin (0.2));
+    }
+
+    const auto id = rig.proc.controlId();
+    const float value = rig.proc.slot().findControl (id)->getValue();
+    const auto saved = rig.state();
+    ProcessorRig reopened;
+    reopened.setState (saved);
+    REQUIRE(reopened.proc.slot().isLoaded());
+    CHECK(reopened.proc.controlId() == id);
+    CHECK(reopened.proc.slot().findControl (id)->getValue() == Approx (value).margin (1e-4));
 }

@@ -58,8 +58,7 @@ void AutoGain::finishCapture()
 
 void AutoGain::cancel()
 {
-    const auto state = shown_.state;
-    const bool wasRunning = state == AutoState::Armed || state == AutoState::Capturing || state == AutoState::Searching;
+    const bool wasRunning = shown_.isBusy();
     stopTimer();
     stopWork();
     if (wasRunning)

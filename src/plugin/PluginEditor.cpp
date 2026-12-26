@@ -5,8 +5,9 @@
 namespace {
 constexpr int kMargin = 24;
 constexpr int kHeaderHeight = 56;
-const juce::Rectangle<int> kStatusArea  { 150, 180, 220, 28 };
-const juce::Rectangle<int> kFooterArea  { 0, 604, LufsMonitorEditor::kWidth, 30 };
+constexpr int kTop = LimiterStrip::kHeight;     // everything below the strip is laid out from here
+const juce::Rectangle<int> kStatusArea  { 150, kTop + 180, 220, 28 };
+const juce::Rectangle<int> kFooterArea  { 0, kTop + 604, LufsMonitorEditor::kWidth, 30 };
 }
 
 /** Dark rotary knob with a value arc, in the style of the mockups. */
@@ -45,7 +46,7 @@ public:
 };
 
 LufsMonitorEditor::LufsMonitorEditor (LufsMonitorProcessor& p)
-    : AudioProcessorEditor (p), processor_ (p), knobLook_ (std::make_unique<KnobLook>()), historyGraph_ (p)
+    : AudioProcessorEditor (p), processor_ (p), knobLook_ (std::make_unique<KnobLook>()), historyGraph_ (p), limiterStrip_ (p)
 {
     targetKnob_.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
     targetKnob_.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
@@ -82,6 +83,7 @@ LufsMonitorEditor::LufsMonitorEditor (LufsMonitorProcessor& p)
     addAndMakeVisible (readout_);
     addAndMakeVisible (arcMeter_);
     addAndMakeVisible (historyGraph_);
+    addAndMakeVisible (limiterStrip_);
 
     setResizable (false, false);
     setSize (kWidth, kHeight);
@@ -100,14 +102,16 @@ void LufsMonitorEditor::resized()
 {
     resetButton_.setBounds (kWidth - kMargin - 86, 14, 86, 28);
 
-    targetKnob_.setBounds (kMargin, 96, 116, 116);
-    targetField_.setBounds (150, 122, 176, 46);
-    plusButton_.setBounds (332, 122, 38, 22);
-    minusButton_.setBounds (332, 146, 38, 22);
+    limiterStrip_.setBounds (0, kHeaderHeight, kWidth, LimiterStrip::kHeight);
 
-    readout_.setBounds (kWidth - kMargin - 360, 72, 360, 150);
-    arcMeter_.setBounds (kMargin, 236, kWidth - 2 * kMargin, 214);
-    historyGraph_.setBounds (kMargin, 484, kWidth - 2 * kMargin, 112);
+    targetKnob_.setBounds (kMargin, kTop + 96, 116, 116);
+    targetField_.setBounds (150, kTop + 122, 176, 46);
+    plusButton_.setBounds (332, kTop + 122, 38, 22);
+    minusButton_.setBounds (332, kTop + 146, 38, 22);
+
+    readout_.setBounds (kWidth - kMargin - 360, kTop + 72, 360, 150);
+    arcMeter_.setBounds (kMargin, kTop + 236, kWidth - 2 * kMargin, 214);
+    historyGraph_.setBounds (kMargin, kTop + 484, kWidth - 2 * kMargin, 112);
 }
 
 void LufsMonitorEditor::paint (juce::Graphics& g)
@@ -125,8 +129,8 @@ void LufsMonitorEditor::paint (juce::Graphics& g)
 
     g.setColour (theme::dimText);
     g.setFont (theme::font (13.0f, true));
-    g.drawText ("TARGET LUFS-I", 150, 98, 220, 18, juce::Justification::centredLeft);
-    g.drawText ("LUFS-I OVER TIME", kMargin, 460, 300, 18, juce::Justification::centredLeft);
+    g.drawText ("TARGET LUFS-I", 150, kTop + 98, 220, 18, juce::Justification::centredLeft);
+    g.drawText ("LUFS-I OVER TIME", kMargin, kTop + 460, 300, 18, juce::Justification::centredLeft);
 
     // Status light.
     const auto statusColour = shownMeasuring_ ? theme::toColour (lufs::kGreen) : theme::toColour (lufs::kGrey);
@@ -145,8 +149,13 @@ void LufsMonitorEditor::refresh()
     // A reset is applied by the audio thread; until it runs, show the cleared state.
     const bool resetPending = processor_.isResetPending();
     const float target = processor_.targetLufs();
-    const float lufs = resetPending ? std::numeric_limits<float>::quiet_NaN() : processor_.integratedLufs();
+    float lufs = resetPending ? std::numeric_limits<float>::quiet_NaN() : processor_.integratedLufs();
     const float seconds = resetPending ? 0.0f : processor_.measuredSeconds();
+
+    // While Auto searches, show what its tries measure instead of the live reading.
+    limiterStrip_.refresh();
+    if (const auto snap = processor_.autoGain().snapshot(); snap.state == lufs::AutoState::Searching && ! std::isnan (snap.lastTryLufs))
+        lufs = snap.lastTryLufs;
 
     // If the host has stopped calling us (bypass, suspended processing), we are not measuring.
     const auto blockCounter = processor_.blockCounter();
