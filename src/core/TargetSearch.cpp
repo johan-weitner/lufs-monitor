@@ -7,7 +7,24 @@ namespace lufs {
 namespace {
 constexpr double kSilenceLufs = -100.0;
 constexpr double kNarrowestBracket = 1.0e-4;
-constexpr double kStepEpsilon = 1.0e-9;
+constexpr double kStepEpsilon = 1.0e-4;     // of a step; ranges come from floats
+
+struct Steps { double first, last; };
+
+/** The outermost steps inside the range. */
+Steps stepsInRange (const SearchConfig& config) noexcept
+{
+    const double top = config.numSteps - 1;
+    return { std::ceil (config.lo * top - kStepEpsilon), std::floor (config.hi * top + kStepEpsilon) };
+}
+}
+
+bool TargetSearch::hasValueInRange (const SearchConfig& config) noexcept
+{
+    if (config.numSteps < 2)
+        return true;
+    const auto steps = stepsInRange (config);
+    return steps.first <= steps.last;
 }
 
 TargetSearch::TargetSearch (const SearchConfig& config) : config_ (config)
@@ -17,14 +34,15 @@ TargetSearch::TargetSearch (const SearchConfig& config) : config_ (config)
 
     if (config.numSteps >= 2)
     {
+        if (! hasValueInRange (config))
+        {
+            status_ = SearchStatus::OutOfRange;
+            return;
+        }
         // Snap inwards so no try falls outside the range.
-        const double last = config.numSteps - 1;
-        double first = std::ceil (config.lo * last - kStepEpsilon);
-        double final = std::floor (config.hi * last + kStepEpsilon);
-        if (first > final)      // no step inside the range: use the nearest one
-            first = final = std::round (0.5 * (config.lo + config.hi) * last);
-        a_ = first / last;
-        b_ = final / last;
+        const auto steps = stepsInRange (config);
+        a_ = steps.first / (config.numSteps - 1);
+        b_ = steps.last / (config.numSteps - 1);
     }
 
     next_ = bestValue_ = a_;

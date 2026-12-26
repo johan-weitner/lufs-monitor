@@ -10,7 +10,7 @@
 namespace lufs {
 
 enum class AutoState { Idle, Armed, Capturing, Searching, Done, OutOfRange, Failed };
-enum class AutoFailure { None, TooShort, Silent, CopyFailed, SampleRateChanged, OutOfMemory, NoEffect, Quieter };
+enum class AutoFailure { None, TooShort, Silent, CopyFailed, SampleRateChanged, OutOfMemory, NoEffect, Quieter, EmptyRange };
 
 struct AutoRequest
 {

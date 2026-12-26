@@ -8,7 +8,7 @@ namespace lufs {
 /** Hosts one third-party VST3 in the signal path.
 
     Everything is message-thread only except process(), latencySamples(),
-    canRun(), and prepare()/release(), which the host may call from elsewhere. */
+    isLoaded(), canRun(), and prepare()/release(), which the host may call from elsewhere. */
 class PluginSlot final : private juce::AudioProcessorListener,
                          private juce::AsyncUpdater
 {
@@ -38,7 +38,7 @@ public:
                const juce::MemoryBlock& state, juce::String& error);
     void unload();
 
-    bool isLoaded() const noexcept                          { return instance_ != nullptr; }
+    bool isLoaded() const noexcept                          { return hasInstance_.load(); }     // any thread
     /** False when empty, or when the plugin rejected the current channel layout. */
     bool canRun() const noexcept                            { return runnable_.load (std::memory_order_acquire); }
     juce::String name() const                               { return isLoaded() ? description_.name : juce::String(); }

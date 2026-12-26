@@ -14,6 +14,13 @@ AutoGain::~AutoGain()
     stopWork();
 }
 
+namespace {
+int stepsOf (const juce::AudioProcessorParameter& control)
+{
+    return control.isDiscrete() ? control.getNumSteps() : 0;
+}
+}
+
 //==============================================================================
 bool AutoGain::arm (const AutoRequest& request)
 {
@@ -29,6 +36,17 @@ bool AutoGain::arm (const AutoRequest& request)
     shown_.maxTries = kMaxTries;
     shown_.controlName = control->getName (64);
     shown_.controlHint = request.controlHint;
+
+    // Say so now rather than after the song has been played.
+    SearchConfig range;
+    range.lo = request.rangeLo;
+    range.hi = request.rangeHi;
+    range.numSteps = stepsOf (*control);
+    if (! TargetSearch::hasValueInRange (range))
+    {
+        fail (AutoFailure::EmptyRange);
+        return true;
+    }
 
     const double rate = sampleRate_.load();
     {
@@ -177,7 +195,7 @@ void AutoGain::endCapture()
     if (control == nullptr)
         return fail (AutoFailure::CopyFailed);
 
-    controlSteps_ = control->isDiscrete() ? control->getNumSteps() : 0;
+    controlSteps_ = stepsOf (*control);
     tryNumber_.store (1);
     searchFinished_.store (false);
     shown_.state = AutoState::Searching;
@@ -364,6 +382,7 @@ juce::String AutoGain::statusText (const AutoSnapshot& s, const juce::String& va
         case AutoFailure::OutOfMemory:          return "Ran out of memory while recording";
         case AutoFailure::NoEffect:             return s.controlName + " does not change the loudness" + hint;
         case AutoFailure::Quieter:              return s.controlName + " makes the song quieter" + hint;
+        case AutoFailure::EmptyRange:           return s.controlName + " has no setting inside this range";
         case AutoFailure::None:                 break;
     }
     return {};

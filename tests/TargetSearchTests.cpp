@@ -107,6 +107,17 @@ TEST_CASE("search: stepped sub-range never leaves the range")
     CHECK(r.search.bestValue() == Approx (0.5));
 }
 
+TEST_CASE("search: a range without a legal step is never searched")
+{
+    CHECK_FALSE(TargetSearch::hasValueInRange (config (-14, 0.21, 0.24, 11)));
+    const TargetSearch search (config (-14, 0.21, 0.24, 11));
+    CHECK(search.status() == SearchStatus::OutOfRange);
+    CHECK(search.triesUsed() == 0);
+
+    CHECK(TargetSearch::hasValueInRange (config (-14, 0.21, 0.24)));                // continuous
+    CHECK(TargetSearch::hasValueInRange (config (-14, 0.2f, 0.2001f, 11)));        // a step at the edge, from a float
+}
+
 TEST_CASE("search: wavy curve never exceeds maxTries and returns the closest try")
 {
     const auto r = run (config (-14), wavy);

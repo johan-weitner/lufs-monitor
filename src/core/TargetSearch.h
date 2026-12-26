@@ -26,6 +26,10 @@ class TargetSearch
 public:
     explicit TargetSearch (const SearchConfig&);
 
+    /** False if a stepped control has no step inside the range. A search over
+        such a range ends OutOfRange without a single try. */
+    static bool hasValueInRange (const SearchConfig&) noexcept;
+
     SearchStatus status() const noexcept  { return status_; }
     double nextValue() const noexcept     { return next_; }        // valid while NeedsTry
     /** Loudness measured at nextValue(). NaN (silence) counts as very quiet. */

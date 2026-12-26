@@ -197,12 +197,19 @@ juce::String PluginSlot::valueText (const juce::AudioProcessorParameter& p, floa
 
 void PluginSlot::prepare (juce::AudioChannelSet layout, double sampleRate, int blockSize)
 {
+    {
+        const juce::ScopedLock sl (structureLock_);
+        if (instance_ == nullptr)
+        {
+            updateLatency();
+            return;
+        }
+    }
+
     // Preparing a hosted VST3 waits for the message thread. Take that lock before
     // ours, or a message-thread caller waiting for ours would deadlock with it.
-    std::unique_ptr<juce::MessageManagerLock> messageLock;
-    if (hasInstance_.load())
-        messageLock = std::make_unique<juce::MessageManagerLock>();
-
+    // The slot is looked at again below: it may have been emptied meanwhile.
+    const juce::MessageManagerLock messageLock;
     const juce::ScopedLock sl (structureLock_);
     if (instance_ != nullptr)
     {

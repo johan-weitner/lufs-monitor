@@ -3,6 +3,7 @@
 #include "PluginEditor.h"
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace {
 
@@ -192,6 +193,7 @@ bool LufsMonitorProcessor::loadHosted (const juce::PluginDescription& descriptio
     {
         const juce::ScopedLock lock (stateLock_);
         hostedXml_.reset();
+        restorePending_ = false;        // this choice is newer
         missingName_.clear();
         controlId_ = chosen;
         controlRange_ = { 0.0f, 1.0f };
@@ -213,6 +215,7 @@ void LufsMonitorProcessor::removeHosted()
     {
         const juce::ScopedLock lock (stateLock_);
         hostedXml_.reset();
+        restorePending_ = false;        // this choice is newer
         missingName_.clear();
         controlId_.clear();
         controlRange_ = { 0.0f, 1.0f };
@@ -310,15 +313,28 @@ void LufsMonitorProcessor::markSessionChanged()
 //==============================================================================
 std::unique_ptr<juce::XmlElement> LufsMonitorProcessor::createHostedXml() const
 {
-    // Outside the lock: off the message thread, a hosted plugin waits for the
-    // message thread here, which may itself be waiting for our lock.
-    const auto pluginState = slot_.saveState();
+    // State that is not in the slot is the current one, also when it is "no plugin".
+    std::unique_ptr<juce::XmlElement> waiting;
+    const auto isWaiting = [&]
+    {
+        const juce::ScopedLock lock (stateLock_);
+        if (hostedXml_ != nullptr)
+            waiting = std::make_unique<juce::XmlElement> (*hostedXml_);
+        return hostedXml_ != nullptr || restorePending_;
+    };
 
+    if (isWaiting() || ! slot_.isLoaded())
+        return waiting;
+
+    // Holds off loading and removing until the snapshot is complete. Taken before
+    // stateLock_, which the message thread may be waiting for. Then look again:
+    // the slot may have changed while we waited.
+    const juce::MessageManagerLock messageLock;
+    if (isWaiting() || ! slot_.isLoaded())
+        return waiting;
+
+    const auto pluginState = slot_.saveState();
     const juce::ScopedLock lock (stateLock_);
-    if (hostedXml_ != nullptr)
-        return std::make_unique<juce::XmlElement> (*hostedXml_);
-    if (! slot_.isLoaded())
-        return nullptr;
 
     auto xml = std::make_unique<juce::XmlElement> (kHostedTag);
     xml->setAttribute ("controlId", controlId_);
@@ -358,6 +374,7 @@ void LufsMonitorProcessor::setStateInformation (const void* data, int sizeInByte
     {
         const juce::ScopedLock lock (stateLock_);
         hostedXml_ = std::move (hosted);
+        restorePending_ = true;
         missingName_.clear();
     }
 
@@ -374,6 +391,8 @@ void LufsMonitorProcessor::restoreHosted()
     std::unique_ptr<juce::XmlElement> xml;
     {
         const juce::ScopedLock lock (stateLock_);
+        if (! std::exchange (restorePending_, false))
+            return;     // already restored, or overridden by a manual choice
         if (hostedXml_ != nullptr)
             xml = std::make_unique<juce::XmlElement> (*hostedXml_);
     }
@@ -407,6 +426,8 @@ void LufsMonitorProcessor::restoreHosted()
     const juce::ScopedLock lock (stateLock_);
     controlId_.clear();
     controlRange_ = { 0.0f, 1.0f };
+    if (restorePending_)
+        return;         // a newer state arrived meanwhile; its own restore follows
     if (loaded)
     {
         hostedXml_.reset();

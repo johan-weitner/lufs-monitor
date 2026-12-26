@@ -122,6 +122,8 @@ private:
     /** Saved plugin state that is not in the slot: waiting for the message
         thread, or kept because the plugin is missing. */
     std::unique_ptr<juce::XmlElement> hostedXml_;
+    /** A restore is due on the message thread. Without hostedXml_ it will empty the slot. */
+    bool restorePending_ = false;
     juce::String missingName_;
 
     std::shared_ptr<bool> alive_ = std::make_shared<bool> (true);

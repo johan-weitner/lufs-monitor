@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cmath>
 #include <thread>
+#include <utility>
 #include "AutoGain.h"
 #include "CaptureBuffer.h"
 #include "KnownPlugins.h"
@@ -273,6 +274,36 @@ TEST_CASE("slot: preparing from another thread does not deadlock with the messag
         host.join();
     }
     CHECK(rig.slot.canRun());
+}
+
+TEST_CASE("slot: loading while another thread prepares does not deadlock")
+{
+    SlotRig rig;
+    const auto found = rig.slot.describe (fixture(), rig.error);
+    REQUIRE(found.size() == 1);
+
+    // The slot is empty when prepare() starts, and may be filled before it has the lock.
+    std::atomic<bool> stop { false };
+    std::atomic<int> running { 3 };
+    std::vector<std::thread> hosts;
+    for (int t = 0; t < 3; ++t)
+        hosts.emplace_back ([&]
+        {
+            while (! stop)
+                rig.slot.prepare (stereo, 48000.0, 256);
+            --running;
+        });
+    for (int i = 0; i < 300; ++i)
+    {
+        CHECK(rig.slot.load (found[0], stereo, 48000.0, 512, {}, rig.error));
+        rig.slot.unload();
+        if (i % 10 == 0)
+            testsig::pump (1);
+    }
+    stop = true;
+    REQUIRE(testsig::pumpUntil ([&] { return running.load() == 0; }, 5000));
+    for (auto& host : hosts)
+        host.join();
 }
 
 TEST_CASE("slot: state round trip restores parameter values")
@@ -594,6 +625,17 @@ TEST_CASE("auto: a control that falls is an error only when it should rise")
             CHECK(rig.control (0).getValue() == Approx (7.0f / 24.0f).margin (0.006));
         }
     }
+}
+
+TEST_CASE("auto: a range between two steps is refused before recording")
+{
+    AutoRig rig;
+    rig.control (1).setValueNotifyingHost (0.5f);
+    REQUIRE(rig.arm (1, 0.1f, 0.2f));           // Mode has 0, 0.5 and 1
+    CHECK(rig.state() == AutoState::Failed);
+    CHECK(rig.autoGain.snapshot().failure == AutoFailure::EmptyRange);
+    CHECK(rig.status() == "Mode has no setting inside this range");
+    CHECK(rig.control (1).getValue() == Approx (0.5f));
 }
 
 TEST_CASE("auto: a position jump ends the capture and starts the search")
@@ -945,6 +987,97 @@ TEST_CASE("processor: state set from another thread loads the plugin on the mess
         std::thread ([&] { shortLived.setState (saved); }).join();
     }
     testsig::pump (50);
+}
+
+TEST_CASE("processor: several states set before the message thread runs: the last one wins")
+{
+    ProcessorRig source;
+    source.load();
+    source.control (0).setValueNotifyingHost (0.25f);
+    const auto first = source.state();
+    source.control (0).setValueNotifyingHost (0.5f);
+    const auto last = source.state();
+
+    ProcessorRig rig;
+    std::thread ([&] { rig.setState (first); rig.setState (last); }).join();
+    testsig::pump (50);
+    REQUIRE(rig.proc.slot().isLoaded());
+    CHECK(rig.control (0).getValue() == Approx (0.5f));
+}
+
+TEST_CASE("processor: a state set while another is being restored is not lost")
+{
+    ProcessorRig source;
+    source.load();
+    source.control (0).setValueNotifyingHost (0.25f);
+    const auto first = source.state();
+    source.control (0).setValueNotifyingHost (0.5f);
+    const auto last = source.state();
+
+    ProcessorRig rig;
+    bool sent = false;
+    rig.proc.beforeSlotChange = [&]
+    {
+        if (! std::exchange (sent, true))
+            std::thread ([&] { rig.setState (last); }).join();
+    };
+    rig.setState (first);
+    REQUIRE(sent);
+    testsig::pump (50);
+    REQUIRE(rig.proc.slot().isLoaded());
+    CHECK(rig.control (0).getValue() == Approx (0.5f));
+}
+
+TEST_CASE("processor: loading or removing by hand overrides a state still waiting")
+{
+    ProcessorRig source;
+    source.load();
+    source.control (0).setValueNotifyingHost (0.5f);
+    const auto saved = source.state();
+
+    ProcessorRig loaded;
+    std::thread ([&] { loaded.setState (saved); }).join();
+    loaded.load();
+    testsig::pump (50);
+    REQUIRE(loaded.proc.slot().isLoaded());
+    CHECK(loaded.control (0).getValue() == Approx (0.0f));
+
+    ProcessorRig removed;
+    std::thread ([&] { removed.setState (saved); }).join();
+    removed.proc.removeHosted();
+    testsig::pump (50);
+    CHECK_FALSE(removed.proc.slot().isLoaded());
+}
+
+TEST_CASE("processor: saving while an empty state waits does not bring the old plugin back")
+{
+    const auto empty = ProcessorRig().state();
+    ProcessorRig rig;
+    rig.load();
+    std::thread ([&] { rig.setState (empty); }).join();
+    CHECK(toXml (rig.state())->getChildByName ("HOSTED") == nullptr);
+    testsig::pump (50);
+    CHECK_FALSE(rig.proc.slot().isLoaded());
+}
+
+TEST_CASE("processor: saving from another thread while the plugin is replaced saves the new one")
+{
+    ProcessorRig rig;
+    rig.load();
+    rig.control (0).setValueNotifyingHost (0.5f);
+
+    juce::MemoryBlock saved;
+    std::atomic<bool> done { false };
+    std::thread host ([&] { saved = rig.state(); done = true; });
+    juce::Thread::sleep (100);                  // the host is now waiting for the message thread
+    rig.load();                                 // a fresh plugin: Gain is 0
+    REQUIRE(testsig::pumpUntil ([&] { return done.load(); }, 5000));
+    host.join();
+
+    ProcessorRig reopened;
+    reopened.setState (saved);
+    REQUIRE(reopened.proc.slot().isLoaded());
+    CHECK(reopened.control (0).getValue() == Approx (0.0f));
 }
 
 TEST_CASE("processor: announces that the plugin is about to go")
