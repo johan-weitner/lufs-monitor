@@ -84,16 +84,11 @@ LUFS_REAL_LIMITER="/Library/Audio/Plug-Ins/VST3/Limit Pro.vst3" build/tests/lufs
 - `src/plugin` — JUCE processor and editor, plugin hosting, Auto.
 - `tests` — Catch2 tests, including the EBU Tech 3341 integrated-loudness cases.
 
-## Licence note
-
-JUCE is dual-licensed (AGPLv3 or the commercial JUCE licence). This project
-uses it under AGPLv3, which covers personal use and open-source distribution.
-Distributing a closed-source build requires a JUCE commercial licence.
-
 ## License
 
 Copyright (C) 2026 Johan Weitner
 
 LUFS Monitor is free software under the [GNU Affero General Public License,
 version 3](LICENSE). It comes with no warranty. It is built with
-[JUCE](https://juce.com), used here under the same license.
+[JUCE](https://juce.com), used here under the same license. Distributing a
+closed-source build would require a commercial JUCE license.
