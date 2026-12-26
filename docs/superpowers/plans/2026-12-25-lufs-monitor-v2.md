@@ -37,6 +37,37 @@
 
 ---
 
+## Amendments (2026-12-26, approved by Johan) — these override the task text below
+
+A1. **Known plugins** (Tasks 4, 6). New `src/plugin/KnownPlugins.h`:
+    `struct KnownPlugin { const char* plugin; const char* control; const char* hint; };`
+    `const KnownPlugin* findKnownPlugin (const juce::String& pluginName);`
+    `LufsMonitorProcessor::loadHosted` selects the known control after a
+    successful load. Tests: name lookup, exact-name match (`Loud`, never
+    `mp1_Loud`), unknown plugin selects nothing, restored state keeps its control.
+A2. **Control must work** (Tasks 1, 5). `TargetSearch` adds
+    `double lufsAtLo() const; double lufsAtHi() const;` (NaN until tried).
+    `AutoFailure` adds `NoEffect`, `Quieter`; `AutoGain::arm` takes a
+    `juce::String controlHint` and `bool expectRising`. The live control is
+    restored on both. Tests: stepped "Mode" control → NoEffect; a rising-expected
+    control that falls → Quieter; a falling control without the expectation is
+    searched normally. TestLimiter gains a third parameter, index 2, id "match",
+    name "Match" (off/on): when on, output is divided by gain squared, so
+    loudness falls as gain rises.
+A3. **Move the knob** (Tasks 4, 6, 7). `PluginSlot::Listener` adds
+    `slotControlTouched (const juce::String& controlId)`, from the parameter
+    change-gesture begin. Processor: `bool learning() const; void setLearning (bool);`
+    — on after loading an unknown plugin, off after the first touch or any
+    choice. The Control menu's first item is "Move a knob to choose…".
+A4. **Waiting in tests** (Tasks 4–7). `MessageManager::runDispatchLoopUntil` needs
+    `JUCE_MODAL_LOOPS_PERMITTED`, which would change the shipped plugin. Tests
+    pump with `CFRunLoopRunInMode` instead.
+A5. Test counts in `Expected:` lines grow accordingly; the requirement is all
+    pass, none skipped. The Task 5 test "stepped control ends on a real step"
+    is replaced by the NoEffect test (Mode has no audible effect).
+
+---
+
 ## File Structure
 
 ```

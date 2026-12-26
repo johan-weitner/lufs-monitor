@@ -63,7 +63,9 @@ Control: [ Gain ▾ ]   Range: [====|--------|====]  0.0 dB … +18.0 dB
   second menu to pick one.
 - **Open** shows the hosted plugin's own window (a generic slider view if it
   has none). **Remove** unloads it.
-- **Control** lists the hosted plugin's automatable parameters by name.
+- **Control** lists the hosted plugin's automatable parameters by name. These
+  are the plugin's internal names, which can differ from the labels on its
+  knobs. See "Choosing the control" below.
   **Range** is a two-ended slider over that parameter; its ends are shown in
   the parameter's own units. Default: the full range.
 - **Auto** is enabled when a plugin is loaded and a control is chosen. The
@@ -85,6 +87,20 @@ updates it when the hosted plugin changes it.
 **Channels.** The hosted plugin must accept LUFS Monitor's own layout (mono or
 stereo, main bus only; side-chain and extra buses disabled). If it cannot, the
 load is refused with a message and the slot stays as it was.
+
+**Choosing the control.** Three ways, in this order:
+
+1. *Known plugins.* Loading one of these selects its control automatically:
+   Master Plan 2 → `Loud` (not `mp1_Loud`), Limit Pro → `Gain` (its window
+   says "Limiter Gain"). Matched by exact plugin and parameter name; if the
+   parameter is not there, nothing is selected.
+2. *Move the knob.* While no control is chosen, or after picking "Move a knob
+   to choose…" at the top of the Control menu, the first parameter the user
+   grabs in the hosted plugin's window becomes the control. This happens once;
+   after that, moving knobs never changes the choice.
+3. *The list.*
+
+A session's saved control always wins over 1.
 
 **Auto states** (status line text in quotes):
 
@@ -118,7 +134,14 @@ load is refused with a message and the slot stays as it was.
 - Stepped parameters are only ever set to real steps.
 - **Result.** In Done and Out of range, the hosted plugin's control is set to
   the winning value. Nothing else in the hosted plugin is touched.
-- **Failed** reasons: "Recording too short", "Recording is silent",
+- **The control must work.** If the two ends of the range measure within 0.1 LU
+  of each other and neither is on target → Failed "<control> does not change
+  the loudness". If a known plugin's control measures more than 0.1 LU quieter
+  at the top of the range than at the bottom → Failed "<control> makes the song
+  quieter". For known plugins the usual cause is added: " — is Legacy on?"
+  (Master Plan 2), " — is Gain Match on?" (Limit Pro). For other plugins a
+  falling control is legitimate (a threshold) and is searched normally.
+- **Failed** reasons: the two above, "Recording too short", "Recording is silent",
   "Plugin could not be copied for the search", "Sample rate changed — record
   again", "Ran out of memory while recording". On Failed the control keeps
   its value from before Auto.
@@ -216,7 +239,18 @@ live measurement, Reset, mono/stereo, sample rates.
   via the message thread, depending on what JUCE 9's hosted VST3 parameters
   guarantee — read the JUCE source before choosing.
 
+## Measured on the intended limiters (2026-12-26)
+
+Throwaway JUCE host, 8 s synthetic signal, 48 kHz. Master Plan 2 1.0.8 and
+Limit Pro 2.6.49 both load in mono and stereo, copy their state to a second
+instance, give identical results on repeated offline renders, and rise steadily
+in loudness over the control's range. Latency 8176 and 390 samples. About 22 ms
+and 10 ms of rendering per second of audio (Limit Pro oversampled: 47 ms).
+
 ## Known risks (accepted)
+
+- A plugin that does not report knob grabs to its host cannot use "move the
+  knob"; the list is the fallback.
 
 - Some limiters behave differently offline than live, or are not
   deterministic. The prediction can then be off; the next real playback is
