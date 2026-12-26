@@ -2,7 +2,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include "CaptureBuffer.h"
+#include "KnownPlugins.h"
 #include "OfflineRenderer.h"
+#include "PluginSlot.h"
+#include "Pump.h"
 #include "SignalHelpers.h"
 #include "fixtures/TestLimiter/TestLimiter.h"
 
@@ -107,4 +110,227 @@ TEST_CASE("renderLoudness: latency is skipped, so exactly the recording is measu
     direct.prepare (48000.0, 2);
     testsig::feed (direct, testsig::sine (48000.0, 1000.0, -23.0, 0.4), 2);
     CHECK(rig.render (0.0f).lufs == Approx (direct.integratedLufs()).margin (0.0001));
+}
+
+//==============================================================================
+namespace {
+
+const juce::File fixture() { return juce::File (LUFS_TEST_LIMITER_VST3); }
+const auto stereo = juce::AudioChannelSet::stereo();
+const auto mono = juce::AudioChannelSet::mono();
+
+struct SlotRig : PluginSlot::Listener
+{
+    PluginSlot slot { *this };
+    std::vector<int> latencies;
+    juce::StringArray touched;
+    juce::String error;
+
+    void slotLatencyChanged (int samples) override               { latencies.push_back (samples); }
+    void slotControlTouched (const juce::String& id) override    { touched.add (id); }
+
+    bool load (juce::AudioChannelSet layout = stereo, const juce::MemoryBlock& state = {})
+    {
+        const auto found = slot.describe (fixture(), error);
+        return ! found.isEmpty() && slot.load (found[0], layout, 48000.0, 512, state, error);
+    }
+
+    juce::AudioProcessorParameter& control (int index) { return *slot.controls()[index]; }
+
+    /** Processes a constant-level buffer until the latency is flushed; returns the last sample. */
+    float steadyOutput (float input, bool bypassed = false)
+    {
+        juce::AudioBuffer<float> buffer (2, 512);
+        for (int block = 0; block < 4; ++block)
+        {
+            for (int c = 0; c < 2; ++c)
+                juce::FloatVectorOperations::fill (buffer.getWritePointer (c), input, 512);
+            REQUIRE(slot.process (buffer, bypassed));
+        }
+        return buffer.getSample (1, 511);
+    }
+};
+}
+
+TEST_CASE("slot: describe finds TestLimiter in its bundle")
+{
+    SlotRig rig;
+    const auto found = rig.slot.describe (fixture(), rig.error);
+    REQUIRE(found.size() == 1);
+    CHECK(found[0].name == "TestLimiter");
+    CHECK(found[0].pluginFormatName == "VST3");
+}
+
+TEST_CASE("slot: describe of a missing file is empty with an error")
+{
+    SlotRig rig;
+    CHECK(rig.slot.describe (juce::File ("/nonexistent/Gone.vst3"), rig.error).isEmpty());
+    CHECK(rig.error.isNotEmpty());
+}
+
+TEST_CASE("slot: empty slot does not touch the buffer")
+{
+    SlotRig rig;
+    juce::AudioBuffer<float> buffer (2, 64);
+    buffer.clear();
+    buffer.setSample (0, 3, 0.25f);
+    CHECK_FALSE(rig.slot.process (buffer, false));
+    CHECK(buffer.getSample (0, 3) == 0.25f);
+    CHECK(rig.slot.latencySamples() == 0);
+    CHECK(rig.slot.name().isEmpty());
+    CHECK(rig.slot.controls().isEmpty());
+}
+
+TEST_CASE("slot: loaded plugin processes audio and reports latency")
+{
+    SlotRig rig;
+    REQUIRE(rig.load());
+    CHECK(rig.slot.latencySamples() == 64);
+    REQUIRE(rig.latencies.size() == 1);
+    CHECK(rig.latencies[0] == 64);
+    rig.control (0).setValue (0.25f);
+    CHECK(rig.steadyOutput (0.1f) == Approx (0.1995f).margin (0.001f));
+}
+
+TEST_CASE("slot: bypassed processing leaves the level unchanged but keeps the delay")
+{
+    SlotRig rig;
+    REQUIRE(rig.load());
+    rig.control (0).setValue (1.0f);
+    CHECK(rig.steadyOutput (0.1f, true) == Approx (0.1f));
+
+    juce::AudioBuffer<float> buffer (2, 512);
+    buffer.clear();
+    for (int i = 0; i < 4; ++i)
+        rig.slot.process (buffer, true);
+    buffer.clear();
+    buffer.setSample (0, 0, 0.5f);
+    rig.slot.process (buffer, true);
+    CHECK(buffer.getSample (0, 0) == 0.0f);
+    CHECK(buffer.getSample (0, 64) == Approx (0.5f));
+
+    CHECK(rig.steadyOutput (0.01f) == Approx (0.1585f).margin (0.001f));   // back to +24 dB afterwards
+}
+
+TEST_CASE("slot: blocks larger than prepared are still processed whole")
+{
+    SlotRig rig;
+    REQUIRE(rig.load());
+    rig.control (0).setValue (0.25f);
+    juce::AudioBuffer<float> buffer (2, 2000);
+    for (int c = 0; c < 2; ++c)
+        juce::FloatVectorOperations::fill (buffer.getWritePointer (c), 0.1f, 2000);
+    REQUIRE(rig.slot.process (buffer, false));
+    for (int i : { 600, 1100, 1999 })
+        CHECK(buffer.getSample (0, i) == Approx (0.1995f).margin (0.001f));
+}
+
+TEST_CASE("slot: refuses a plugin that cannot run in mono and keeps what was loaded")
+{
+    SlotRig rig;
+    REQUIRE(rig.load());
+    rig.control (0).setValue (0.25f);
+    CHECK_FALSE(rig.load (mono));
+    CHECK(rig.error == "TestLimiter cannot run in mono");
+    CHECK(rig.slot.isLoaded());
+    CHECK(rig.steadyOutput (0.1f) == Approx (0.1995f).margin (0.001f));
+}
+
+TEST_CASE("slot: a layout change the plugin rejects passes audio through until it fits again")
+{
+    SlotRig rig;
+    REQUIRE(rig.load());
+    rig.control (0).setValue (0.25f);
+    rig.slot.prepare (mono, 48000.0, 512);
+    CHECK_FALSE(rig.slot.canRun());
+    CHECK(rig.slot.latencySamples() == 0);
+    juce::AudioBuffer<float> buffer (1, 512);
+    buffer.clear();
+    CHECK_FALSE(rig.slot.process (buffer, false));
+    rig.slot.prepare (stereo, 48000.0, 512);
+    CHECK(rig.slot.canRun());
+    CHECK(rig.slot.latencySamples() == 64);
+    CHECK(rig.steadyOutput (0.1f) == Approx (0.1995f).margin (0.001f));
+}
+
+TEST_CASE("slot: state round trip restores parameter values")
+{
+    SlotRig rig;
+    REQUIRE(rig.load());
+    rig.control (0).setValueNotifyingHost (0.5f);
+    rig.control (1).setValueNotifyingHost (1.0f);
+    rig.steadyOutput (0.0f);
+    const auto state = rig.slot.saveState();
+    rig.slot.unload();
+    CHECK(rig.slot.saveState().isEmpty());
+    REQUIRE(rig.load (stereo, state));
+    CHECK(rig.control (0).getValue() == Approx (0.5f).margin (1e-4));
+    CHECK(rig.control (1).getCurrentValueAsText() == "C");
+}
+
+TEST_CASE("slot: createCopy has the same settings and is independent")
+{
+    SlotRig rig;
+    REQUIRE(rig.load());
+    rig.control (0).setValueNotifyingHost (0.5f);
+    const auto copy = rig.slot.createCopy (48000.0, 512, rig.error);
+    REQUIRE(copy != nullptr);
+    auto* copied = PluginSlot::findControlIn (*copy, PluginSlot::controlId (rig.control (0)));
+    REQUIRE(copied != nullptr);
+    CHECK(copied->getValue() == Approx (0.5f).margin (1e-4));
+    CHECK(copy->isNonRealtime());
+    copied->setValue (0.9f);
+    CHECK(rig.control (0).getValue() == Approx (0.5f).margin (1e-4));
+}
+
+TEST_CASE("slot: controls leave out the bypass switch and are found by id")
+{
+    SlotRig rig;
+    REQUIRE(rig.load());
+    juce::StringArray names;
+    for (auto* c : rig.slot.controls())
+        names.add (c->getName (64));
+    CHECK(names == juce::StringArray { "Gain", "Mode", "Match" });
+    CHECK(rig.slot.findControl (PluginSlot::controlId (rig.control (1))) == &rig.control (1));
+    CHECK(rig.slot.findControl ("nope") == nullptr);
+    CHECK(rig.slot.findControl ("") == nullptr);
+}
+
+TEST_CASE("slot: grabbing a knob reports which control it was")
+{
+    SlotRig rig;
+    REQUIRE(rig.load());
+    rig.control (1).beginChangeGesture();
+    rig.control (1).endChangeGesture();
+    CHECK(testsig::pumpUntil ([&] { return rig.touched.size() == 1; }, 2000));
+    CHECK(rig.touched[0] == PluginSlot::controlId (rig.control (1)));
+}
+
+TEST_CASE("slot: unload returns latency to zero and notifies")
+{
+    SlotRig rig;
+    REQUIRE(rig.load());
+    rig.slot.unload();
+    CHECK_FALSE(rig.slot.isLoaded());
+    CHECK(rig.slot.latencySamples() == 0);
+    CHECK(rig.latencies.back() == 0);
+}
+
+TEST_CASE("slot: listBundles finds VST3s but never LUFS Monitor itself")
+{
+    for (const auto& f : PluginSlot::listBundles())
+    {
+        CHECK(f.hasFileExtension ("vst3"));
+        CHECK(f.getFileName() != "LUFS Monitor.vst3");
+    }
+}
+
+TEST_CASE("known plugins: Master Plan 2 and Limit Pro, by exact name")
+{
+    REQUIRE(findKnownPlugin ("Master Plan 2") != nullptr);
+    CHECK(juce::String (findKnownPlugin ("Master Plan 2")->control) == "Loud");
+    REQUIRE(findKnownPlugin ("Limit Pro") != nullptr);
+    CHECK(juce::String (findKnownPlugin ("Limit Pro")->control) == "Gain");
+    CHECK(findKnownPlugin ("Limit Go") == nullptr);
+    CHECK(findKnownPlugin ("") == nullptr);
 }
