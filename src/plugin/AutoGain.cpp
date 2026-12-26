@@ -306,7 +306,10 @@ void AutoGain::stopWork()
     cancelPendingUpdate();
     copy_.reset();
 
-    capture_.configure (capture_.sampleRate(), capture_.numChannels(), 0, 1);     // frees the recording
+    {
+        const juce::SpinLock::ScopedLockType lock (captureLock_);
+        capture_.configure (capture_.sampleRate(), capture_.numChannels(), 0, 1);     // frees the recording
+    }
     tryNumber_.store (0);
     lastTryLufs_.store (AutoSnapshot::kNaN);
 }
